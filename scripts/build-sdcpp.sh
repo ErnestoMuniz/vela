@@ -4,7 +4,7 @@ set -euo pipefail
 VELA_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SDCPP_DIR="${SDCPP_DIR:-$VELA_DIR/stable-diffusion.cpp}"
 SDCPP_REPO="${SDCPP_REPO:-https://github.com/leejet/stable-diffusion.cpp.git}"
-SDCPP_REF="${SDCPP_REF:-}"
+SDCPP_REF="${SDCPP_REF:-400a53052b71177602590abfb33f8a39829d7d0a}"
 BUILD_DIR="${BUILD_DIR:-$SDCPP_DIR/build}"
 GENERATOR="${GENERATOR:-}"
 
@@ -17,11 +17,11 @@ echo "[vela] sd.cpp   : $SDCPP_DIR"
 
 if [ ! -d "$SDCPP_DIR/.git" ]; then
     echo "[vela] Cloning stable-diffusion.cpp..."
-    git clone --recursive "$SDCPP_REPO" "$SDCPP_DIR"
+    git clone "$SDCPP_REPO" "$SDCPP_DIR"
     if [ -n "$SDCPP_REF" ]; then
         git -C "$SDCPP_DIR" checkout "$SDCPP_REF"
-        git -C "$SDCPP_DIR" submodule update --init --recursive
     fi
+    git -C "$SDCPP_DIR" submodule update --init --recursive
 fi
 
 if git -C "$SDCPP_DIR" apply --reverse --check "$VELA_DIR/sdcpp-vela.patch" >/dev/null 2>&1; then

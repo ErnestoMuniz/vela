@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       sdcpp_ref:
-        description: "Optional stable-diffusion.cpp git ref/tag/commit (empty = upstream HEAD)"
+        description: "Optional stable-diffusion.cpp git ref/tag/commit (default: tested 400a530)"
         required: false
         default: ""
       create_release:
@@ -37,11 +37,10 @@ jobs:
         env:
           SDCPP_REF: ${{ inputs.sdcpp_ref }}
         run: |
-          git clone --recursive https://github.com/leejet/stable-diffusion.cpp.git sdcpp
-          if [ -n "$SDCPP_REF" ]; then
-            git -C sdcpp checkout "$SDCPP_REF"
-            git -C sdcpp submodule update --init --recursive
-          fi
+          REF="${SDCPP_REF:-400a53052b71177602590abfb33f8a39829d7d0a}"
+          git clone https://github.com/leejet/stable-diffusion.cpp.git sdcpp
+          git -C sdcpp checkout "$REF"
+          git -C sdcpp submodule update --init --recursive
           git -C sdcpp apply "$PWD/sdcpp-vela.patch"
 
       - name: Configure & build sd-cli, sd-server (with embedded Vela)
@@ -101,11 +100,10 @@ jobs:
         env:
           SDCPP_REF: ${{ inputs.sdcpp_ref }}
         run: |
-          git clone --recursive https://github.com/leejet/stable-diffusion.cpp.git sdcpp
-          if ($env:SDCPP_REF) {
-            git -C sdcpp checkout $env:SDCPP_REF
-            git -C sdcpp submodule update --init --recursive
-          }
+          $ref = if ($env:SDCPP_REF) { $env:SDCPP_REF } else { "400a53052b71177602590abfb33f8a39829d7d0a" }
+          git clone https://github.com/leejet/stable-diffusion.cpp.git sdcpp
+          git -C sdcpp checkout $ref
+          git -C sdcpp submodule update --init --recursive
           git -C sdcpp apply "$PWD\sdcpp-vela.patch"
 
       - name: Configure & build sd-cli, sd-server, and Vela tools

@@ -1,10 +1,10 @@
-diff --git i/CMakeLists.txt w/CMakeLists.txt
-index a3a0100..5c4e4b9 100644
---- i/CMakeLists.txt
-+++ w/CMakeLists.txt
-@@ -406,6 +406,20 @@ if(SD_WEBM)
-     target_compile_definitions(${SD_LIB} PRIVATE SD_USE_WEBM)
-     target_link_libraries(${SD_LIB} PRIVATE webm)
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 14e4887..5ba982d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -445,6 +445,20 @@ if(SD_OPUS)
+     target_compile_definitions(${SD_LIB} PRIVATE SD_USE_OPUS)
+     target_link_libraries(${SD_LIB} PRIVATE opus)
  endif()
 +set(SD_VELA_DIR "" CACHE PATH "Path to Vela Vulkan engine directory (auto-detects ../vela if present)")
 +if(NOT SD_VELA_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../vela/CMakeLists.txt")
@@ -23,11 +23,11 @@ index a3a0100..5c4e4b9 100644
  if (SD_CUDA)
      find_package(CUDAToolkit REQUIRED)
      # Keep the driver stub on downstream link lines when no driver is installed.
-diff --git i/src/model/diffusion/minimax_h3.hpp w/src/model/diffusion/minimax_h3.hpp
-index 6d896a3..f6ae0a1 100644
---- i/src/model/diffusion/minimax_h3.hpp
-+++ w/src/model/diffusion/minimax_h3.hpp
-@@ -18,6 +18,9 @@
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+index d825fcf..0795ed9 100644
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -19,6 +19,9 @@
  #include "model/common/block.hpp"
  #include "model/diffusion/dit.hpp"
  #include "model/diffusion/model.hpp"
@@ -37,15 +37,15 @@ index 6d896a3..f6ae0a1 100644
  
  namespace MiniMaxH3 {
  
-@@ -1355,6 +1358,7 @@ namespace MiniMaxH3 {
-         sd::Tensor<int32_t> curve_upper_index_input_cache;
+@@ -1383,6 +1386,7 @@ namespace MiniMaxH3 {
          sd::Tensor<float> curve_fraction_input_cache;
          sd::Tensor<int32_t> token_index_input_cache;
+         sd::Tensor<int32_t> modulation_index_input_cache;
 +        std::string vela_standalone_path;
  
          MiniMaxH3Runner(ggml_backend_t backend,
                          const String2TensorStorage& tensors,
-@@ -1383,7 +1387,17 @@ namespace MiniMaxH3 {
+@@ -1411,7 +1415,17 @@ namespace MiniMaxH3 {
                  }
              }
              LOG_INFO("MiniMax-H3 attention chunk budget: %.3g GiB (0 disables grouping)", head_chunk_budget_gib);
@@ -64,7 +64,7 @@ index 6d896a3..f6ae0a1 100644
          }
  
          std::string get_desc() override {
-@@ -1392,6 +1406,9 @@ namespace MiniMaxH3 {
+@@ -1420,6 +1434,9 @@ namespace MiniMaxH3 {
  
          void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors,
                                 const std::string& prefix) override {
@@ -74,7 +74,7 @@ index 6d896a3..f6ae0a1 100644
              model.get_param_tensors(tensors, prefix);
          }
  
-@@ -1617,6 +1634,79 @@ namespace MiniMaxH3 {
+@@ -1694,6 +1711,79 @@ namespace MiniMaxH3 {
                                         r_v,
                                         r_a);
  
@@ -152,23 +152,23 @@ index 6d896a3..f6ae0a1 100644
 +#endif
 +
              auto get_graph = [&](int64_t tile_rows) {
-                 return build_graph(*params.x, *params.context, conditions, audio_conditions, layout,
+                 return build_graph(*params.x, *params.context, extra->prefix_id, conditions, audio_conditions, layout,
                                     extra->audio_length, sigma_v, sigma_a, audio_scale, extra->video_sigma_next, tile_rows);
-diff --git i/src/model/vae/minimax_h3_vae.hpp w/src/model/vae/minimax_h3_vae.hpp
-index 48846de..4167694 100644
---- i/src/model/vae/minimax_h3_vae.hpp
-+++ w/src/model/vae/minimax_h3_vae.hpp
-@@ -18,6 +18,9 @@
+diff --git a/src/model/vae/minimax_h3_vae.hpp b/src/model/vae/minimax_h3_vae.hpp
+index c903f04..bbe9c5b 100644
+--- a/src/model/vae/minimax_h3_vae.hpp
++++ b/src/model/vae/minimax_h3_vae.hpp
+@@ -19,6 +19,9 @@
  #include "model/diffusion/dit.hpp"
  #include "model/vae/minimax_h3_sol_attention.hpp"
  #include "model/vae/vae.hpp"
 +#ifdef SD_USE_VELA
-+#include "../../../../vela/vela_api.h"
++#include "vela_api.h"
 +#endif
  
  namespace MiniMaxH3VAE {
  
-@@ -644,6 +647,7 @@ namespace MiniMaxH3VAE {
+@@ -641,6 +644,7 @@ namespace MiniMaxH3VAE {
          sd::Tensor<float> latents_std;
          sd::Tensor<float> rope_cache;
          std::array<int64_t, 3> rope_shape{};
@@ -176,7 +176,7 @@ index 48846de..4167694 100644
  
          MiniMaxH3VideoVAERunner(ggml_backend_t backend,
                                  const String2TensorStorage& tensor_storage_map,
-@@ -669,6 +673,12 @@ namespace MiniMaxH3VAE {
+@@ -666,6 +670,12 @@ namespace MiniMaxH3VAE {
                             2.961095094680786f, 2.769419908523560f, 3.049618482589722f, 2.108805418014527f,
                             3.276226282119751f, 3.162735700607300f, 2.281681299209595f, 2.612784385681153f}) {
              scale_input = false;
@@ -189,7 +189,7 @@ index 48846de..4167694 100644
              model.init(params_ctx, tensor_storage_map, prefix);
          }
  
-@@ -1034,9 +1044,48 @@ namespace MiniMaxH3VAE {
+@@ -1032,9 +1042,48 @@ namespace MiniMaxH3VAE {
                  }
                  if (config.sol) {
                      const auto& shape  = input.shape();
@@ -239,10 +239,10 @@ index 48846de..4167694 100644
                      const int64_t rows = std::max(shifted_rope.shape()[3], pixel_mean.shape()[3] *
                                                                                 sol_output_frames(shape[2], config.patch_size_t));
                      sol_row_ids        = sd::Tensor<int32_t>({rows});
-diff --git i/src/model_loader.cpp w/src/model_loader.cpp
-index 8b54ec3..b351e5a 100644
---- i/src/model_loader.cpp
-+++ w/src/model_loader.cpp
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+index c5d2486..3e2f398 100644
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
 @@ -20,6 +20,9 @@
  #include "core/util.h"
  #include "model_io/gguf_io.h"
@@ -253,7 +253,7 @@ index 8b54ec3..b351e5a 100644
  #include "model_io/torch_legacy_io.h"
  #include "model_io/torch_zip_io.h"
  #include "model_loader.h"
-@@ -199,6 +202,19 @@ bool ModelLoader::init_from_file(const std::string& file_path, const std::string
+@@ -209,6 +212,19 @@ bool ModelLoader::init_from_file(const std::string& file_path, const std::string
      return add_file(file_path, prefix);
  }
  
@@ -273,7 +273,7 @@ index 8b54ec3..b351e5a 100644
  bool ModelLoader::parse_file(const std::string& file_path, const std::string& prefix) {
      FileStamp stamp;
      if (!read_file_stamp(file_path, stamp)) {
-@@ -220,6 +236,40 @@ bool ModelLoader::parse_file(const std::string& file_path, const std::string& pr
+@@ -230,6 +246,40 @@ bool ModelLoader::parse_file(const std::string& file_path, const std::string& pr
          }
          LOG_VERBOSE("parse '%s' using diffusers format, prefix = '%s'", file_path.c_str(), prefix.c_str());
          return init_from_diffusers_file(file_path, prefix);
@@ -314,7 +314,7 @@ index 8b54ec3..b351e5a 100644
      } else if (is_gguf_file(file_path)) {
          LOG_VERBOSE("parse '%s' using gguf format, prefix = '%s'", file_path.c_str(), prefix.c_str());
          return init_from_gguf_file(file_path, prefix);
-@@ -285,6 +335,9 @@ bool ModelLoader::init_from_gguf_file(const std::string& file_path, const std::s
+@@ -295,6 +345,9 @@ bool ModelLoader::init_from_gguf_file(const std::string& file_path, const std::s
              tensor_storage.name = prefix + tensor_storage.name;
          }
          tensor_storage.file_index = file_index;
@@ -324,7 +324,7 @@ index 8b54ec3..b351e5a 100644
  
          add_tensor_storage(tensor_storage);
      }
-@@ -309,6 +362,9 @@ bool ModelLoader::init_from_safetensors_file(const std::string& file_path, const
+@@ -319,6 +372,9 @@ bool ModelLoader::init_from_safetensors_file(const std::string& file_path, const
              tensor_storage.name = prefix + tensor_storage.name;
          }
          tensor_storage.file_index = file_index;
@@ -334,7 +334,7 @@ index 8b54ec3..b351e5a 100644
  
          add_tensor_storage(tensor_storage);
  
-@@ -379,6 +435,9 @@ bool ModelLoader::init_from_torch_legacy_file(const std::string& file_path, cons
+@@ -389,6 +445,9 @@ bool ModelLoader::init_from_torch_legacy_file(const std::string& file_path, cons
              tensor_storage.name = prefix + tensor_storage.name;
          }
          tensor_storage.file_index = file_index;
@@ -344,7 +344,7 @@ index 8b54ec3..b351e5a 100644
  
          add_tensor_storage(tensor_storage);
      }
-@@ -403,6 +462,9 @@ bool ModelLoader::init_from_torch_zip_file(const std::string& file_path, const s
+@@ -413,6 +472,9 @@ bool ModelLoader::init_from_torch_zip_file(const std::string& file_path, const s
              tensor_storage.name = prefix + tensor_storage.name;
          }
          tensor_storage.file_index = file_index;
@@ -354,7 +354,7 @@ index 8b54ec3..b351e5a 100644
  
          add_tensor_storage(tensor_storage);
  
-@@ -1202,6 +1264,9 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+@@ -1305,6 +1367,9 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
      for (size_t file_index = 0; file_index < file_data.size(); ++file_index) {
          auto& fdata                  = file_data[file_index];
          const std::string& file_path = fdata.path;
