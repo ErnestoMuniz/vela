@@ -1,0 +1,138 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+// H3-Navi-VAE: Pure W8A8 128x128 GEMM with FUSED SCALED RESIDUAL EPILOGUE!
+// X[m, n] += fma(float(dot_i8) * A_scale[m], B_scale[n], Bias[n]) * ResScale[n]
+
+#define BM 128
+#define BN 128
+#define BK 64
+#define WG_X 16
+#define WG_Y 16
+#define TM 8
+#define TN 8
+#define BK4 16
+#define BK16 4
+
+layout(local_size_x = WG_X, local_size_y = WG_Y, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufAq     { ivec4 A_q4[]; };
+layout(std430, binding = 1) readonly buffer BufAsc    { float A_scale[]; };
+layout(std430, binding = 2) readonly buffer BufBq     { ivec4 B_tile4[]; };
+layout(std430, binding = 3) readonly buffer BufBsc    { float B_scale[]; };
+layout(std430, binding = 4) readonly buffer BufBias   { float Bias[]; };
+layout(std430, binding = 5) readonly buffer BufRsc    { float ResScale[]; };
+layout(std430, binding = 6) buffer BufX               { float X[]; };
+
+layout(push_constant) uniform PC { uint M, N, K; } pc;
+
+shared int sA[BK4][BM + 4];
+shared int sB[BK4][BN + 4];
+
+void main() {
+    const uint tx  = gl_LocalInvocationID.x;
+    const uint ty  = gl_LocalInvocationID.y;
+    const uint tid = ty * WG_X + tx;
+
+    const uint num_wg_n  = (pc.N + BN - 1u) / BN;
+    const uint num_wg_m  = (pc.M + BM - 1u) / BM;
+    const uint linear_id = gl_WorkGroupID.y * num_wg_n + gl_WorkGroupID.x;
+    const uint GROUP_M   = 16u;
+    const uint group_sz  = GROUP_M * num_wg_n;
+    const uint group_id  = linear_id / group_sz;
+    const uint first_m   = group_id * GROUP_M;
+    const uint group_m   = min(num_wg_m - first_m, GROUP_M);
+    const uint in_group  = linear_id - group_id * group_sz;
+    const uint tile_m    = first_m + (in_group % group_m);
+    const uint tile_n    = in_group / group_m;
+
+    const uint wg_m = tile_m * BM;
+    const uint wg_n = tile_n * BN;
+
+    const uint K16 = pc.K >> 4;
+    const uint NUM_TILES = pc.K / BK;
+    const uint B_TILE_IVEC4 = BN * BK16;
+    const uint b_base = tile_n * NUM_TILES * B_TILE_IVEC4;
+
+    const uint lm0 = tid >> 2, lk0 = tid & 3u, k4_0 = lk0 << 2;
+    const uint lm1 = lm0 + 64u;
+    const uint gm0 = wg_m + lm0, gm1 = wg_m + lm1;
+    const bool v0 = (gm0 < pc.M), v1 = (gm1 < pc.M);
+    const uint a_off0 = gm0 * K16 + lk0, a_off1 = gm1 * K16 + lk0;
+
+    const uint r0 = ty * 4u;
+    const uint c0 = tx * 4u;
+
+    int acc[TM][TN];
+    for (int i = 0; i < TM; ++i)
+        for (int j = 0; j < TN; ++j) acc[i][j] = 0;
+
+    {
+        ivec4 a0 = v0 ? A_q4[a_off0] : ivec4(0);
+        ivec4 a1 = v1 ? A_q4[a_off1] : ivec4(0);
+        ivec4 b0 = B_tile4[b_base + tid];
+        ivec4 b1 = B_tile4[b_base + tid + 256u];
+        sA[k4_0 + 0][lm0] = a0.x; sA[k4_0 + 1][lm0] = a0.y; sA[k4_0 + 2][lm0] = a0.z; sA[k4_0 + 3][lm0] = a0.w;
+        sA[k4_0 + 0][lm1] = a1.x; sA[k4_0 + 1][lm1] = a1.y; sA[k4_0 + 2][lm1] = a1.z; sA[k4_0 + 3][lm1] = a1.w;
+        sB[k4_0 + 0][lm0] = b0.x; sB[k4_0 + 1][lm0] = b0.y; sB[k4_0 + 2][lm0] = b0.z; sB[k4_0 + 3][lm0] = b0.w;
+        sB[k4_0 + 0][lm1] = b1.x; sB[k4_0 + 1][lm1] = b1.y; sB[k4_0 + 2][lm1] = b1.z; sB[k4_0 + 3][lm1] = b1.w;
+        barrier();
+    }
+
+    for (uint t = 0u; t < NUM_TILES; ++t) {
+        const uint nt = t + 1u;
+        ivec4 pa0 = ivec4(0), pa1 = ivec4(0), pb0 = ivec4(0), pb1 = ivec4(0);
+        if (nt < NUM_TILES) {
+            pa0 = v0 ? A_q4[a_off0 + nt * BK16] : ivec4(0);
+            pa1 = v1 ? A_q4[a_off1 + nt * BK16] : ivec4(0);
+            pb0 = B_tile4[b_base + nt * B_TILE_IVEC4 + tid];
+            pb1 = B_tile4[b_base + nt * B_TILE_IVEC4 + tid + 256u];
+        }
+
+        for (uint k4 = 0u; k4 < BK4; ++k4) {
+            int ar[8], br[8];
+            ar[0] = sA[k4][r0 + 0];  ar[1] = sA[k4][r0 + 1];  ar[2] = sA[k4][r0 + 2];  ar[3] = sA[k4][r0 + 3];
+            ar[4] = sA[k4][r0 + 64]; ar[5] = sA[k4][r0 + 65]; ar[6] = sA[k4][r0 + 66]; ar[7] = sA[k4][r0 + 67];
+            br[0] = sB[k4][c0 + 0];  br[1] = sB[k4][c0 + 1];  br[2] = sB[k4][c0 + 2];  br[3] = sB[k4][c0 + 3];
+            br[4] = sB[k4][c0 + 64]; br[5] = sB[k4][c0 + 65]; br[6] = sB[k4][c0 + 66]; br[7] = sB[k4][c0 + 67];
+            for (int i = 0; i < 8; ++i)
+                for (int j = 0; j < 8; ++j)
+                    acc[i][j] = dotPacked4x8EXT(ar[i], br[j]) + acc[i][j];
+        }
+
+        if (nt < NUM_TILES) {
+            barrier();
+            sA[k4_0 + 0][lm0] = pa0.x; sA[k4_0 + 1][lm0] = pa0.y; sA[k4_0 + 2][lm0] = pa0.z; sA[k4_0 + 3][lm0] = pa0.w;
+            sA[k4_0 + 0][lm1] = pa1.x; sA[k4_0 + 1][lm1] = pa1.y; sA[k4_0 + 2][lm1] = pa1.z; sA[k4_0 + 3][lm1] = pa1.w;
+            sB[k4_0 + 0][lm0] = pb0.x; sB[k4_0 + 1][lm0] = pb0.y; sB[k4_0 + 2][lm0] = pb0.z; sB[k4_0 + 3][lm0] = pb0.w;
+            sB[k4_0 + 0][lm1] = pb1.x; sB[k4_0 + 1][lm1] = pb1.y; sB[k4_0 + 2][lm1] = pb1.z; sB[k4_0 + 3][lm1] = pb1.w;
+            barrier();
+        }
+    }
+
+    float bs[8], bi[8], rs[8];
+    for (int j = 0; j < 4; ++j) {
+        uint gn0 = wg_n + c0 + uint(j), gn1 = gn0 + 64u;
+        bs[j]     = (gn0 < pc.N) ? B_scale[gn0]  : 0.0; bi[j]     = (gn0 < pc.N) ? Bias[gn0]  : 0.0; rs[j]     = (gn0 < pc.N) ? ResScale[gn0]  : 0.0;
+        bs[4 + j] = (gn1 < pc.N) ? B_scale[gn1]  : 0.0; bi[4 + j] = (gn1 < pc.N) ? Bias[gn1]  : 0.0; rs[4 + j] = (gn1 < pc.N) ? ResScale[gn1]  : 0.0;
+    }
+    for (int hi = 0; hi < 2; ++hi) {
+        for (int i = 0; i < 4; ++i) {
+            uint gm = wg_m + r0 + uint(hi) * 64u + uint(i);
+            if (gm < pc.M) {
+                float asc = A_scale[gm];
+                for (int hj = 0; hj < 2; ++hj) {
+                    for (int j = 0; j < 4; ++j) {
+                        uint gn = wg_n + c0 + uint(hj) * 64u + uint(j);
+                        if (gn < pc.N) {
+                            float v = fma(float(acc[hi * 4 + i][hj * 4 + j]) * asc, bs[hj * 4 + j], bi[hj * 4 + j]);
+                            X[gm * pc.N + gn] = fma(v, rs[hj * 4 + j], X[gm * pc.N + gn]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

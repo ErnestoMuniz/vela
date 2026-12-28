@@ -1,0 +1,52 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Compute cosine similarity between spatiotemporal token pairs (a, b) for motion-adaptive Res-ToMe.
+// Dispatch: (N_pairs, 1, 1), WG = 128 threads.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufX     { float X[]; };     // [L, D]
+layout(std430, binding = 1) readonly buffer BufPairs { uvec2 Pairs[]; }; // [N_pairs] (a, b)
+layout(std430, binding = 2) writeonly buffer BufSim  { float Sim[]; };   // [N_pairs]
+
+layout(push_constant) uniform PC {
+    uint N_pairs;
+    uint D;
+} pc;
+
+shared float s_red[4];
+
+float red_sum(float v) {
+    float s = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+    barrier();
+    float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    barrier();
+    return tot;
+}
+
+void main() {
+    const uint p   = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (p >= pc.N_pairs) return;
+
+    uvec2 ab = Pairs[p];
+    uint off_a = ab.x * pc.D;
+    uint off_b = ab.y * pc.D;
+
+    float dot_v = 0.0, na = 0.0, nb = 0.0;
+    for (uint d = tid; d < pc.D; d += 128u) {
+        float va = X[off_a + d];
+        float vb = X[off_b + d];
+        dot_v += va * vb;
+        na    += va * va;
+        nb    += vb * vb;
+    }
+    float sd  = red_sum(dot_v);
+    float sna = red_sum(na);
+    float snb = red_sum(nb);
+    if (tid == 0u) {
+        Sim[p] = sd * inversesqrt(max(sna * snb, 1e-12));
+    }
+}

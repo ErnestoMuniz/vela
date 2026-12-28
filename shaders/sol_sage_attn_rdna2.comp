@@ -1,0 +1,262 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+// SOL-Sage-RDNA2: Block-Sparse + INT8 Flash Attention for MiniMax H3 (D=128, Wave32)
+//  - Q_i8: int32[H, L, 32]       (128 signed int8s per token)
+//  - Q_scale: float[H, L]        (per-token Q scale * 1/sqrt(128))
+//  - K_i8: int32[H, L, 32]       (128 signed int8s per token, K-smoothed)
+//  - K_scale: float[H, NB]       (per-block-64 K scale)
+//  - V_f16: f16vec2[H, L, 64]    (128 fp16s per token)
+//  - RouteList: uint[H, NB, MAX_ROUTES] (compact list of active K block indices per Q block)
+//  - RouteCount: uint[H, NB]     (number of active K blocks for this (h, qb); if 0xFFFFFFFF -> dense!)
+//  - Out: float[H, L, 128]
+//
+// Geometry: Br=64, Bc=64, D=128, WG = 16x16 = 256 threads (8 Wave32s)
+//  - tx in [0..15], ty in [0..15]
+//  - Each thread owns 4 query rows: r = ty*4 + 0..3
+//  - In Q*K^T (64x64): thread owns 4 key cols c = tx*4 + 0..3 -> 16 INT32 scores via v_dot4c_i32_i8!
+//  - Softmax: tx in [0..15] are 16 consecutive lanes in ONE Wave32 -> subgroupClusteredMax/Add(..., 16)!
+//  - In P*V (64x128): thread owns 8 output dims d = tx*8 + 0..7 -> 32 FP32 accumulators via f16vec2 FMA!
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufQ   { ivec4   Q_i8[]; };    // [H, L, 8] ivec4
+layout(std430, binding = 1) readonly buffer BufQs  { float   Q_scale[]; }; // [H, L] (pre-multiplied by 1/sqrt(128))
+layout(std430, binding = 2) readonly buffer BufK   { ivec4   K_i8[]; };    // [H, L, 8] ivec4
+layout(std430, binding = 3) readonly buffer BufKs  { float   K_scale[]; }; // [H, NB]
+layout(std430, binding = 4) readonly buffer BufV   { f16vec2 V_f16[]; };   // [H, L, 64]
+layout(std430, binding = 5) readonly buffer BufRL  { uint    RouteList[]; };
+layout(std430, binding = 6) readonly buffer BufRC  { uint    RouteCount[]; };
+layout(std430, binding = 7) writeonly buffer BufO  { float   Out[]; };
+
+layout(push_constant) uniform PC {
+    uint  H;
+    uint  L;
+    uint  NB;
+    uint  max_routes;
+    float v_unscale; // 128.0
+    uint  h_offset;
+} pc;
+
+// LDS layout (total = 8.5 KB + 8.5 KB + 17 KB + 8.5 KB = 42.5 KB <= 64 KB!)
+shared int     sQ[32][68];      // [d4=32][br=64+4]
+shared int     sK[32][68];      // [d4=32][bc=64+4]
+shared f16vec2 sP[64][34];      // [br=64][bc/2=32+2]  (packed pairs of P along Bc!)
+shared f16vec2 sV[64][66];      // [bc=64][d/2=64+2]   (packed pairs of V along D!)
+
+void main() {
+    const uint tx  = gl_LocalInvocationID.x; // 0..15
+    const uint ty  = gl_LocalInvocationID.y; // 0..15
+    const uint tid = ty * 16u + tx;          // 0..255
+
+    const uint qb = gl_WorkGroupID.x;              // query block 0..NB-1
+    const uint h  = gl_WorkGroupID.y + pc.h_offset; // head 0..H-1
+
+    const uint q_base = qb * 64u;
+    const uint r0     = ty * 4u;             // 4 local query rows
+    const uint c0     = tx * 4u;             // 4 local key cols
+    const uint d0_2   = tx * 4u;             // 4 f16vec2 (= 8 dims) per thread
+
+    // Load Q_i8 tile [64 x 128] into sQ ONCE for all K blocks!
+    // 64 * 8 ivec4 = 512 ivec4 -> 2 ivec4 per thread!
+    const uint head_q_ivec4 = h * pc.L * 8u;
+    for (uint l = 0u; l < 2u; ++l) {
+        uint idx = tid + l * 256u;
+        uint lr  = idx >> 3;     // 0..63
+        uint ld8 = idx & 7u;     // 0..7
+        uint gr  = q_base + lr;
+        ivec4 v  = (gr < pc.L) ? Q_i8[head_q_ivec4 + gr * 8u + ld8] : ivec4(0);
+        uint d4  = ld8 * 4u;
+        sQ[d4 + 0u][lr] = v.x;
+        sQ[d4 + 1u][lr] = v.y;
+        sQ[d4 + 2u][lr] = v.z;
+        sQ[d4 + 3u][lr] = v.w;
+    }
+
+    float q_sc[4];
+    for (uint i = 0u; i < 4u; ++i) {
+        uint gr = q_base + r0 + i;
+        q_sc[i] = (gr < pc.L) ? Q_scale[h * pc.L + gr] : 0.0;
+    }
+
+    barrier();
+
+    // Online softmax state & output accumulators in registers
+    float m_i[4];
+    float l_i[4];
+    vec2  O_acc[4][4]; // 4 rows x 4 vec2 (= 8 dims) = 32 floats
+    for (uint i = 0u; i < 4u; ++i) {
+        m_i[i] = -1e30;
+        l_i[i] = 0.0;
+        for (uint d = 0u; d < 4u; ++d) O_acc[i][d] = vec2(0.0);
+    }
+
+    const uint rc_raw   = RouteCount[h * pc.NB + qb];
+    const bool is_dense = (rc_raw == 0xFFFFFFFFu);
+    const uint n_blocks = is_dense ? pc.NB : rc_raw;
+    const uint rl_base  = (h * pc.NB + qb) * pc.max_routes;
+    const uint head_v   = h * pc.L * 64u;
+
+    for (uint bi = 0u; bi < n_blocks; ++bi) {
+        const uint kb     = is_dense ? bi : RouteList[rl_base + bi];
+        const uint k_base = kb * 64u;
+        const float k_sc  = K_scale[h * pc.NB + kb];
+
+        // 1) Cooperative load K_i8[kb] (512 ivec4 -> 2/thread) AND V_f16[kb] (4096 f16vec2 -> 16/thread)
+        for (uint l = 0u; l < 2u; ++l) {
+            uint idx = tid + l * 256u;
+            uint lc  = idx >> 3;
+            uint ld8 = idx & 7u;
+            uint gc  = k_base + lc;
+            ivec4 v  = (gc < pc.L) ? K_i8[head_q_ivec4 + gc * 8u + ld8] : ivec4(0);
+            uint d4  = ld8 * 4u;
+            sK[d4 + 0u][lc] = v.x;
+            sK[d4 + 1u][lc] = v.y;
+            sK[d4 + 2u][lc] = v.z;
+            sK[d4 + 3u][lc] = v.w;
+        }
+        // Load V_f16[64][64] -> 16 f16vec2 per thread (coalesced along D!)
+        {
+            uint lc_base = tid >> 4;     // 0..15 (16 threads per row: 4 f16vec2 each -> 64 f16vec2/row!)
+            uint d2_off  = (tid & 15u) * 4u;
+            for (uint step = 0u; step < 4u; ++step) {
+                uint lc = lc_base + step * 16u;
+                uint gc = k_base + lc;
+                if (gc < pc.L) {
+                    uint v_off = head_v + gc * 64u + d2_off;
+                    sV[lc][d2_off + 0u] = V_f16[v_off + 0u];
+                    sV[lc][d2_off + 1u] = V_f16[v_off + 1u];
+                    sV[lc][d2_off + 2u] = V_f16[v_off + 2u];
+                    sV[lc][d2_off + 3u] = V_f16[v_off + 3u];
+                } else {
+                    sV[lc][d2_off + 0u] = f16vec2(0.0);
+                    sV[lc][d2_off + 1u] = f16vec2(0.0);
+                    sV[lc][d2_off + 2u] = f16vec2(0.0);
+                    sV[lc][d2_off + 3u] = f16vec2(0.0);
+                }
+            }
+        }
+        barrier();
+
+        // 2) Q * K^T in INT8 using v_dot4c_i32_i8 (4x4 per thread across 32 d4 steps = 512 DP4As!)
+        int S_i[4][4];
+        for (uint i = 0u; i < 4u; ++i)
+            for (uint j = 0u; j < 4u; ++j)
+                S_i[i][j] = 0;
+
+        for (uint d4 = 0u; d4 < 32u; ++d4) {
+            int q0 = sQ[d4][r0 + 0u];
+            int q1 = sQ[d4][r0 + 1u];
+            int q2 = sQ[d4][r0 + 2u];
+            int q3 = sQ[d4][r0 + 3u];
+
+            int k0 = sK[d4][c0 + 0u];
+            int k1 = sK[d4][c0 + 1u];
+            int k2 = sK[d4][c0 + 2u];
+            int k3 = sK[d4][c0 + 3u];
+
+            S_i[0][0] = dotPacked4x8EXT(q0, k0) + S_i[0][0];
+            S_i[0][1] = dotPacked4x8EXT(q0, k1) + S_i[0][1];
+            S_i[0][2] = dotPacked4x8EXT(q0, k2) + S_i[0][2];
+            S_i[0][3] = dotPacked4x8EXT(q0, k3) + S_i[0][3];
+
+            S_i[1][0] = dotPacked4x8EXT(q1, k0) + S_i[1][0];
+            S_i[1][1] = dotPacked4x8EXT(q1, k1) + S_i[1][1];
+            S_i[1][2] = dotPacked4x8EXT(q1, k2) + S_i[1][2];
+            S_i[1][3] = dotPacked4x8EXT(q1, k3) + S_i[1][3];
+
+            S_i[2][0] = dotPacked4x8EXT(q2, k0) + S_i[2][0];
+            S_i[2][1] = dotPacked4x8EXT(q2, k1) + S_i[2][1];
+            S_i[2][2] = dotPacked4x8EXT(q2, k2) + S_i[2][2];
+            S_i[2][3] = dotPacked4x8EXT(q2, k3) + S_i[2][3];
+
+            S_i[3][0] = dotPacked4x8EXT(q3, k0) + S_i[3][0];
+            S_i[3][1] = dotPacked4x8EXT(q3, k1) + S_i[3][1];
+            S_i[3][2] = dotPacked4x8EXT(q3, k2) + S_i[3][2];
+            S_i[3][3] = dotPacked4x8EXT(q3, k3) + S_i[3][3];
+        }
+
+        // 3) Online softmax across tx=0..15 using Wave32 subgroupClusteredMax/Add (ZERO LDS barrier!)
+        for (uint i = 0u; i < 4u; ++i) {
+            float sc = q_sc[i] * k_sc;
+            float s0 = (k_base + c0 + 0u < pc.L) ? float(S_i[i][0]) * sc : -1e30;
+            float s1 = (k_base + c0 + 1u < pc.L) ? float(S_i[i][1]) * sc : -1e30;
+            float s2 = (k_base + c0 + 2u < pc.L) ? float(S_i[i][2]) * sc : -1e30;
+            float s3 = (k_base + c0 + 3u < pc.L) ? float(S_i[i][3]) * sc : -1e30;
+
+            float local_max = max(max(s0, s1), max(s2, s3));
+            float row_max   = subgroupClusteredMax(local_max, 16u);
+            float m_new     = max(m_i[i], row_max);
+            float alpha     = exp(m_i[i] - m_new);
+
+            float p0 = exp(s0 - m_new);
+            float p1 = exp(s1 - m_new);
+            float p2 = exp(s2 - m_new);
+            float p3 = exp(s3 - m_new);
+
+            float row_sum = subgroupClusteredAdd((p0 + p1) + (p2 + p3), 16u);
+            l_i[i] = l_i[i] * alpha + row_sum;
+            m_i[i] = m_new;
+
+            // Rescale existing O_acc for this row
+            O_acc[i][0] *= alpha;
+            O_acc[i][1] *= alpha;
+            O_acc[i][2] *= alpha;
+            O_acc[i][3] *= alpha;
+
+            // Store P as f16vec2 into sP[r][c/2]
+            sP[r0 + i][tx * 2u + 0u] = f16vec2(float16_t(p0), float16_t(p1));
+            sP[r0 + i][tx * 2u + 1u] = f16vec2(float16_t(p2), float16_t(p3));
+        }
+
+        barrier();
+
+        // 4) O_acc += P * V (64x64 * 64x128 -> 4x8 per thread)
+        // Loop over Bc in pairs (c2 = 0..31 -> 2 keys at a time) using FP16->FP32 FMA
+        for (uint c2 = 0u; c2 < 32u; ++c2) {
+            uint c = c2 * 2u;
+            vec2 v0_0 = vec2(sV[c + 0u][d0_2 + 0u]);
+            vec2 v0_1 = vec2(sV[c + 0u][d0_2 + 1u]);
+            vec2 v0_2 = vec2(sV[c + 0u][d0_2 + 2u]);
+            vec2 v0_3 = vec2(sV[c + 0u][d0_2 + 3u]);
+
+            vec2 v1_0 = vec2(sV[c + 1u][d0_2 + 0u]);
+            vec2 v1_1 = vec2(sV[c + 1u][d0_2 + 1u]);
+            vec2 v1_2 = vec2(sV[c + 1u][d0_2 + 2u]);
+            vec2 v1_3 = vec2(sV[c + 1u][d0_2 + 3u]);
+
+            for (uint i = 0u; i < 4u; ++i) {
+                vec2 p01 = vec2(sP[r0 + i][c2]);
+                O_acc[i][0] = fma(vec2(p01.x), v0_0, fma(vec2(p01.y), v1_0, O_acc[i][0]));
+                O_acc[i][1] = fma(vec2(p01.x), v0_1, fma(vec2(p01.y), v1_1, O_acc[i][1]));
+                O_acc[i][2] = fma(vec2(p01.x), v0_2, fma(vec2(p01.y), v1_2, O_acc[i][2]));
+                O_acc[i][3] = fma(vec2(p01.x), v0_3, fma(vec2(p01.y), v1_3, O_acc[i][3]));
+            }
+        }
+
+        barrier();
+    }
+
+    // 5) Normalize by l_i and store Out[H, L, 128]
+    const uint head_o = h * pc.L * 128u;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint gr = q_base + r0 + i;
+        if (gr < pc.L) {
+            float inv_l = pc.v_unscale / max(l_i[i], 1e-20);
+            uint base = head_o + gr * 128u + tx * 8u;
+            Out[base + 0u] = O_acc[i][0].x * inv_l;
+            Out[base + 1u] = O_acc[i][0].y * inv_l;
+            Out[base + 2u] = O_acc[i][1].x * inv_l;
+            Out[base + 3u] = O_acc[i][1].y * inv_l;
+            Out[base + 4u] = O_acc[i][2].x * inv_l;
+            Out[base + 5u] = O_acc[i][2].y * inv_l;
+            Out[base + 6u] = O_acc[i][3].x * inv_l;
+            Out[base + 7u] = O_acc[i][3].y * inv_l;
+        }
+    }
+}

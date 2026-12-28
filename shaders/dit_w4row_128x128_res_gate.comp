@@ -1,0 +1,160 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+// H3-Navi v6 DiT: ConvRot-H256 W4A8 PER-ROW (Optimal Gaussian Clipped) 128x128 GEMM with FUSED GATED RESIDUAL EPILOGUE
+
+#define UNPACK_S4(nib) int(((nib) & 0x07070707u) | (((~(nib) & 0x08080808u) >> 3u) * 0xF8u))
+
+#define BM 128
+#define BN 128
+#define BK 64
+#define WG_X 16
+#define WG_Y 16
+#define TM 8
+#define TN 8
+#define BK4 16
+#define BK16 4
+
+layout(local_size_x = WG_X, local_size_y = WG_Y, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufAq     { ivec4 A_q4[]; };
+layout(std430, binding = 1) readonly buffer BufAsc    { float A_scale[]; };
+layout(std430, binding = 2) readonly buffer BufBq     { uvec4 B_tile4[]; }; // [N/128, K/64, 256] uvec4
+layout(std430, binding = 3) readonly buffer BufBsc    { float B_scale[]; }; // [N] fp32
+layout(std430, binding = 4) buffer BufX               { vec4  X4[]; };      // [M, N/4]
+layout(std430, binding = 5) readonly buffer BufMods   { vec4  Mods4[]; };   // [rows, 6, N/4]
+layout(std430, binding = 6) readonly buffer BufTokMod { uint  TokMod[]; };
+
+layout(push_constant) uniform PC {
+    uint M, N, K;
+    uint gate_slot; // 2 = MSA, 5 = MLP, 0xFFFFFFFF = ungated
+} pc;
+
+shared int sA[BK4][BM + 4];
+shared int sB[BK4][BN + 4];
+
+void main() {
+    const uint tx  = gl_LocalInvocationID.x;
+    const uint ty  = gl_LocalInvocationID.y;
+    const uint tid = ty * WG_X + tx;
+
+    const uint num_wg_n  = (pc.N + BN - 1u) / BN;
+    const uint num_wg_m  = (pc.M + BM - 1u) / BM;
+    const uint linear_id = gl_WorkGroupID.y * num_wg_n + gl_WorkGroupID.x;
+    const uint GROUP_M   = 16u;
+    const uint group_sz  = GROUP_M * num_wg_n;
+    const uint group_id  = linear_id / group_sz;
+    const uint first_m   = group_id * GROUP_M;
+    const uint group_m   = min(num_wg_m - first_m, GROUP_M);
+    const uint in_group  = linear_id - group_id * group_sz;
+    const uint tile_m    = first_m + (in_group % group_m);
+    const uint tile_n    = in_group / group_m;
+
+    const uint wg_m = tile_m * BM;
+    const uint wg_n = tile_n * BN;
+
+    const uint K16       = pc.K >> 4;
+    const uint NUM_TILES = pc.K / BK;
+    const uint b_base    = tile_n * NUM_TILES * 256u;
+
+    const uint lm0  = tid >> 2, lk0 = tid & 3u, k4_0 = lk0 << 2;
+    const uint lm1  = lm0 + 64u;
+    const uint gm0  = wg_m + lm0, gm1 = wg_m + lm1;
+    const bool v0   = (gm0 < pc.M), v1 = (gm1 < pc.M);
+    const uint a_off0 = gm0 * K16 + lk0, a_off1 = gm1 * K16 + lk0;
+
+    const uint bn   = tid >> 1;
+    const uint bk4  = (tid & 1u) << 3;
+
+    const uint r0 = ty * 4u;
+    const uint c0 = tx * 4u;
+
+    int acc[TM][TN];
+    for (int i = 0; i < TM; ++i)
+        for (int j = 0; j < TN; ++j) acc[i][j] = 0;
+
+    {
+        ivec4 a0 = v0 ? A_q4[a_off0] : ivec4(0);
+        ivec4 a1 = v1 ? A_q4[a_off1] : ivec4(0);
+        uvec4 b0 = B_tile4[b_base + tid];
+        sA[k4_0 + 0][lm0] = a0.x; sA[k4_0 + 1][lm0] = a0.y; sA[k4_0 + 2][lm0] = a0.z; sA[k4_0 + 3][lm0] = a0.w;
+        sA[k4_0 + 0][lm1] = a1.x; sA[k4_0 + 1][lm1] = a1.y; sA[k4_0 + 2][lm1] = a1.z; sA[k4_0 + 3][lm1] = a1.w;
+        sB[bk4 + 0][bn] = UNPACK_S4( b0.x        & 0x0F0F0F0Fu);
+        sB[bk4 + 1][bn] = UNPACK_S4((b0.x >> 4u) & 0x0F0F0F0Fu);
+        sB[bk4 + 2][bn] = UNPACK_S4( b0.y        & 0x0F0F0F0Fu);
+        sB[bk4 + 3][bn] = UNPACK_S4((b0.y >> 4u) & 0x0F0F0F0Fu);
+        sB[bk4 + 4][bn] = UNPACK_S4( b0.z        & 0x0F0F0F0Fu);
+        sB[bk4 + 5][bn] = UNPACK_S4((b0.z >> 4u) & 0x0F0F0F0Fu);
+        sB[bk4 + 6][bn] = UNPACK_S4( b0.w        & 0x0F0F0F0Fu);
+        sB[bk4 + 7][bn] = UNPACK_S4((b0.w >> 4u) & 0x0F0F0F0Fu);
+        barrier();
+    }
+
+    for (uint t = 0u; t < NUM_TILES; ++t) {
+        const uint nt = t + 1u;
+        ivec4 pa0 = ivec4(0), pa1 = ivec4(0);
+        uvec4 pb0 = uvec4(0u);
+        if (nt < NUM_TILES) {
+            pa0 = v0 ? A_q4[a_off0 + nt * BK16] : ivec4(0);
+            pa1 = v1 ? A_q4[a_off1 + nt * BK16] : ivec4(0);
+            pb0 = B_tile4[b_base + nt * 256u + tid];
+        }
+
+        for (uint k4 = 0u; k4 < BK4; ++k4) {
+            int ar[8], br[8];
+            ar[0] = sA[k4][r0 + 0];  ar[1] = sA[k4][r0 + 1];  ar[2] = sA[k4][r0 + 2];  ar[3] = sA[k4][r0 + 3];
+            ar[4] = sA[k4][r0 + 64]; ar[5] = sA[k4][r0 + 65]; ar[6] = sA[k4][r0 + 66]; ar[7] = sA[k4][r0 + 67];
+            br[0] = sB[k4][c0 + 0];  br[1] = sB[k4][c0 + 1];  br[2] = sB[k4][c0 + 2];  br[3] = sB[k4][c0 + 3];
+            br[4] = sB[k4][c0 + 64]; br[5] = sB[k4][c0 + 65]; br[6] = sB[k4][c0 + 66]; br[7] = sB[k4][c0 + 67];
+            for (int i = 0; i < 8; ++i)
+                for (int j = 0; j < 8; ++j)
+                    acc[i][j] = dotPacked4x8EXT(ar[i], br[j]) + acc[i][j];
+        }
+
+        if (nt < NUM_TILES) {
+            barrier();
+            sA[k4_0 + 0][lm0] = pa0.x; sA[k4_0 + 1][lm0] = pa0.y; sA[k4_0 + 2][lm0] = pa0.z; sA[k4_0 + 3][lm0] = pa0.w;
+            sA[k4_0 + 0][lm1] = pa1.x; sA[k4_0 + 1][lm1] = pa1.y; sA[k4_0 + 2][lm1] = pa1.z; sA[k4_0 + 3][lm1] = pa1.w;
+            sB[bk4 + 0][bn] = UNPACK_S4( pb0.x        & 0x0F0F0F0Fu);
+            sB[bk4 + 1][bn] = UNPACK_S4((pb0.x >> 4u) & 0x0F0F0F0Fu);
+            sB[bk4 + 2][bn] = UNPACK_S4( pb0.y        & 0x0F0F0F0Fu);
+            sB[bk4 + 3][bn] = UNPACK_S4((pb0.y >> 4u) & 0x0F0F0F0Fu);
+            sB[bk4 + 4][bn] = UNPACK_S4( pb0.z        & 0x0F0F0F0Fu);
+            sB[bk4 + 5][bn] = UNPACK_S4((pb0.z >> 4u) & 0x0F0F0F0Fu);
+            sB[bk4 + 6][bn] = UNPACK_S4( pb0.w        & 0x0F0F0F0Fu);
+            sB[bk4 + 7][bn] = UNPACK_S4((pb0.w >> 4u) & 0x0F0F0F0Fu);
+            barrier();
+        }
+    }
+
+    uint gn0_base = wg_n + c0;
+    vec4 bs0 = vec4(B_scale[gn0_base + 0u], B_scale[gn0_base + 1u], B_scale[gn0_base + 2u], B_scale[gn0_base + 3u]);
+    vec4 bs1 = vec4(B_scale[gn0_base + 64u], B_scale[gn0_base + 65u], B_scale[gn0_base + 66u], B_scale[gn0_base + 67u]);
+
+    const uint N4    = pc.N >> 2;
+    const uint gn4a  = gn0_base >> 2;
+    const uint gn4b  = (gn0_base + 64u) >> 2;
+    const bool gated = (pc.gate_slot != 0xFFFFFFFFu);
+
+    for (int hi = 0; hi < 2; ++hi) {
+        for (int i = 0; i < 4; ++i) {
+            uint gm = wg_m + r0 + uint(hi) * 64u + uint(i);
+            if (gm < pc.M) {
+                float asc = A_scale[gm];
+                vec4 v0 = vec4(float(acc[hi * 4 + i][0]), float(acc[hi * 4 + i][1]),
+                               float(acc[hi * 4 + i][2]), float(acc[hi * 4 + i][3])) * (asc * bs0);
+                vec4 v1 = vec4(float(acc[hi * 4 + i][4]), float(acc[hi * 4 + i][5]),
+                               float(acc[hi * 4 + i][6]), float(acc[hi * 4 + i][7])) * (asc * bs1);
+                if (gated) {
+                    uint m_off4 = (TokMod[gm] * 6u + pc.gate_slot) * N4;
+                    v0 *= Mods4[m_off4 + gn4a];
+                    v1 *= Mods4[m_off4 + gn4b];
+                }
+                X4[gm * N4 + gn4a] += v0;
+                X4[gm * N4 + gn4b] += v1;
+            }
+        }
+    }
+}

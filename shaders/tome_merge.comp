@@ -1,0 +1,61 @@
+#version 460
+
+// Motion-Adaptive Residual-Preserving Token Merge (Res-ToMe)
+// Mode 0 (merge):
+//   For each output token dst in [0..L_small-1]:
+//     uvec4 plan = Plan[dst]: (src_a, src_b, delta_idx, is_merged)
+//     if is_merged == 0: X_out[dst, d] = X_in[src_a, d]
+//     if is_merged == 1:
+//       X_out[dst, d]   = 0.5 * (X_in[src_a, d] + X_in[src_b, d])
+//       Delta[delta, d] = 0.5 * (X_in[src_a, d] - X_in[src_b, d])
+// Mode 1 (unmerge):
+//   For each compressed token dst in [0..L_small-1]:
+//     if is_merged == 0: X_full[src_a, d] = X_small[dst, d]
+//     if is_merged == 1:
+//       m = X_small[dst, d], dl = Delta[delta, d] * alpha
+//       X_full[src_a, d] = m + dl
+//       X_full[src_b, d] = m - dl
+// Dispatch: ((L_small * D + 255) / 256, 1, 1)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer BufFull      { float X_full[]; };
+layout(std430, binding = 1) buffer BufSmall     { float X_small[]; };
+layout(std430, binding = 2) buffer BufDelta     { float Delta[]; };
+layout(std430, binding = 3) readonly buffer BufP { uvec4 Plan[]; };
+
+layout(push_constant) uniform PC {
+    uint  L_small;
+    uint  D;
+    uint  mode;  // 0 = merge (full -> small + delta), 1 = unmerge (small + delta -> full)
+    float alpha; // residual preservation strength (1.0 = exact high-freq preservation)
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint tot = pc.L_small * pc.D;
+    if (idx >= tot) return;
+    uint dst = idx / pc.D;
+    uint d   = idx - dst * pc.D;
+
+    uvec4 pl = Plan[dst];
+    if (pc.mode == 0u) {
+        if (pl.w == 0u) {
+            X_small[idx] = X_full[pl.x * pc.D + d];
+        } else {
+            float a = X_full[pl.x * pc.D + d];
+            float b = X_full[pl.y * pc.D + d];
+            X_small[idx]                  = 0.5 * (a + b);
+            Delta[pl.z * pc.D + d]        = 0.5 * (a - b);
+        }
+    } else {
+        float m = X_small[idx];
+        if (pl.w == 0u) {
+            X_full[pl.x * pc.D + d] = m;
+        } else {
+            float dl = Delta[pl.z * pc.D + d] * pc.alpha;
+            X_full[pl.x * pc.D + d] = m + dl;
+            X_full[pl.y * pc.D + d] = m - dl;
+        }
+    }
+}

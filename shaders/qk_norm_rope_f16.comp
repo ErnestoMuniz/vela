@@ -1,0 +1,132 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Fused QK-RMSNorm + 3D Partial RoPE (FP16 QKV input & FP16 K_rope/V_head output -> 2x less VRAM traffic!)
+// Dispatch: (L, H, 1), WG = 128 threads.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufQ      { float16_t InQ[]; };
+layout(std430, binding = 1) readonly buffer BufK      { float16_t InK[]; };
+layout(std430, binding = 2) readonly buffer BufV      { float16_t InV[]; };
+layout(std430, binding = 3) readonly buffer BufQN     { float     QNormW[]; };
+layout(std430, binding = 4) readonly buffer BufKN     { float     KNormW[]; };
+layout(std430, binding = 5) readonly buffer BufCos    { float     RopeCos[]; };
+layout(std430, binding = 6) readonly buffer BufSin    { float     RopeSin[]; };
+layout(std430, binding = 7) writeonly buffer BufQi8   { int       Q_i8[]; };
+layout(std430, binding = 8) writeonly buffer BufQsc   { float     Q_sc[]; };
+layout(std430, binding = 9) writeonly buffer BufKr    { float16_t K_rope[]; };
+layout(std430, binding = 10) writeonly buffer BufVh   { float16_t V_head[]; };
+
+layout(push_constant) uniform PC {
+    uint  L;
+    uint  H;
+    uint  split_qkv;
+    uint  use_rope;
+    float eps;
+    float qkv_scale; // 128.0 to unscale FP16 QKV range protection for exact RMSNorm
+} pc;
+
+shared float s_vec[128];
+shared float s_red[4];
+
+float reduce_sum_128(float v) {
+    float s = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+    barrier();
+    float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    barrier();
+    return tot;
+}
+
+float reduce_max_128(float v) {
+    float m = subgroupMax(v);
+    if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = m;
+    barrier();
+    float tot = max(max(s_red[0], s_red[1]), max(s_red[2], s_red[3]));
+    barrier();
+    return tot;
+}
+
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    const uint h = gl_WorkGroupID.y;
+    const uint d = gl_LocalInvocationID.x;
+    if (t >= pc.L || h >= pc.H) return;
+
+    const uint inner = pc.H * 128u;
+    float q_val, k_val;
+    float16_t v_raw;
+    if (pc.split_qkv == 0u) {
+        uint base = t * (3u * inner) + h * 128u + d;
+        q_val = float(InQ[base]) * pc.qkv_scale;
+        k_val = float(InQ[base + inner]) * pc.qkv_scale;
+        v_raw = InQ[base + 2u * inner];
+    } else {
+        uint base = t * inner + h * 128u + d;
+        q_val = float(InQ[base]) * pc.qkv_scale;
+        k_val = float(InK[base]) * pc.qkv_scale;
+        v_raw = InV[base];
+    }
+
+    const uint out_hl = (h * pc.L + t) * 128u;
+    V_head[out_hl + d] = v_raw;
+
+    float q_inv = inversesqrt(reduce_sum_128(q_val * q_val) / 128.0 + pc.eps);
+    float qn    = q_val * q_inv * QNormW[d];
+    s_vec[d]    = qn;
+    barrier();
+
+    float qr = qn;
+    if (pc.use_rope != 0u && d < 96u) {
+        if (d < 48u) {
+            float c = RopeCos[t * 48u + d], s = RopeSin[t * 48u + d];
+            qr = s_vec[d] * c - s_vec[d + 48u] * s;
+        } else {
+            uint k = d - 48u;
+            float c = RopeCos[t * 48u + k], s = RopeSin[t * 48u + k];
+            qr = s_vec[k] * s + s_vec[d] * c;
+        }
+    }
+    barrier();
+
+    float q_amax = reduce_max_128(abs(qr));
+    float q_sc   = (q_amax > 0.0) ? (q_amax / 127.0) : 1.0;
+    float q_invs = (q_amax > 0.0) ? (127.0 / q_amax) : 0.0;
+    int qq = clamp(int(roundEven(qr * q_invs)), -127, 127);
+
+    uint lane4 = gl_SubgroupInvocationID & ~3u;
+    int q0 = subgroupShuffle(qq, lane4 + 0u);
+    int q1 = subgroupShuffle(qq, lane4 + 1u);
+    int q2 = subgroupShuffle(qq, lane4 + 2u);
+    int q3 = subgroupShuffle(qq, lane4 + 3u);
+    if ((d & 3u) == 0u) {
+        uint packed = (uint(q0) & 0xFFu) |
+                      ((uint(q1) & 0xFFu) << 8) |
+                      ((uint(q2) & 0xFFu) << 16) |
+                      ((uint(q3) & 0xFFu) << 24);
+        Q_i8[(h * pc.L + t) * 32u + (d >> 2)] = int(packed);
+    }
+    if (d == 0u) Q_sc[h * pc.L + t] = q_sc * 0.08838834764831845;
+
+    float k_inv = inversesqrt(reduce_sum_128(k_val * k_val) / 128.0 + pc.eps);
+    float kn    = k_val * k_inv * KNormW[d];
+    s_vec[d]    = kn;
+    barrier();
+
+    float kr = kn;
+    if (pc.use_rope != 0u && d < 96u) {
+        if (d < 48u) {
+            float c = RopeCos[t * 48u + d], s = RopeSin[t * 48u + d];
+            kr = s_vec[d] * c - s_vec[d + 48u] * s;
+        } else {
+            uint k = d - 48u;
+            float c = RopeCos[t * 48u + k], s = RopeSin[t * 48u + k];
+            kr = s_vec[k] * s + s_vec[d] * c;
+        }
+    }
+    K_rope[out_hl + d] = float16_t(clamp(kr, -65500.0, 65500.0));
+}

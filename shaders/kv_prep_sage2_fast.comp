@@ -1,0 +1,134 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Fast FP16 KV Prep for Sage2 FULL-INT8 Attention:
+//   mode == 0: Per-head partial stats over 8 chunks -> writes partial K_sum[H, 8, 128] & V_amax[H, 8, 128]
+//              Dispatch: (8, H, 1), WG=128 (448 workgroups -> saturates all 28 CUs!)
+//   mode == 1: Reduce 8 chunks -> K_mean[H, 128], V_scale[H, 128]
+//              Dispatch: (H, 1, 1), WG=128
+//   mode == 2: Per-(block_64, head) quantize BOTH K_i8 + K_scale + K_coarse AND V_i8 in ONE single pass!
+//              Dispatch: (NB, H, 1), WG=128 (4480 workgroups -> 100% GPU saturated!)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufKr   { float16_t K_rope[]; };   // [H, L, 128]
+layout(std430, binding = 1) readonly buffer BufVh   { float16_t V_head[]; };   // [H, L, 128]
+layout(std430, binding = 2) buffer BufPart          { vec2      Part[]; };     // [H, 8, 128] (x=ksum, y=vamax)
+layout(std430, binding = 3) buffer BufKm            { float     K_mean[]; };   // [H, 128]
+layout(std430, binding = 4) buffer BufVs            { float     V_scale[]; };  // [H, 128]
+layout(std430, binding = 5) writeonly buffer BufVi  { int       V_i8[]; };     // [H, NB, 16, 128]
+layout(std430, binding = 6) writeonly buffer BufKi  { int       K_i8[]; };     // [H, L, 32]
+layout(std430, binding = 7) writeonly buffer BufKs  { float     K_scale[]; };  // [H, NB]
+layout(std430, binding = 8) writeonly buffer BufKc  { float     K_coarse[]; }; // [H, NB, 128]
+
+layout(push_constant) uniform PC {
+    uint  H;
+    uint  L;
+    uint  NB;
+    uint  mode;
+    float v_unscale; // 128.0 (unscales V_head's 1/128 FP16 range protection!)
+} pc;
+
+shared float s_red[4];
+
+float reduce_max_128(float v) {
+    float m = subgroupMax(v);
+    if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = m;
+    barrier();
+    float tot = max(max(s_red[0], s_red[1]), max(s_red[2], s_red[3]));
+    barrier();
+    return tot;
+}
+
+void main() {
+    const uint d = gl_LocalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        const uint c = gl_WorkGroupID.x; // 0..7
+        const uint h = gl_WorkGroupID.y;
+        if (h >= pc.H) return;
+        const uint chunk = (pc.L + 7u) / 8u;
+        const uint t0 = c * chunk;
+        const uint t1 = min(pc.L, t0 + chunk);
+        const uint head_off = h * pc.L * 128u;
+        float ksum = 0.0, vamax = 0.0;
+        for (uint t = t0; t < t1; ++t) {
+            uint idx = head_off + t * 128u + d;
+            ksum  += float(K_rope[idx]);
+            vamax  = max(vamax, abs(float(V_head[idx])));
+        }
+        Part[(h * 8u + c) * 128u + d] = vec2(ksum, vamax);
+    } else if (pc.mode == 1u) {
+        const uint h = gl_WorkGroupID.x;
+        if (h >= pc.H) return;
+        float ksum = 0.0, vamax = 0.0;
+        for (uint c = 0u; c < 8u; ++c) {
+            vec2 p = Part[(h * 8u + c) * 128u + d];
+            ksum  += p.x;
+            vamax  = max(vamax, p.y);
+        }
+        K_mean[h * 128u + d]  = ksum / float(pc.L);
+        float vsc = (vamax > 0.0) ? (vamax / 127.0) : 1.0;
+        V_scale[h * 128u + d] = (vsc / 127.0) * pc.v_unscale;
+    } else {
+        const uint b = gl_WorkGroupID.x;
+        const uint h = gl_WorkGroupID.y;
+        if (b >= pc.NB || h >= pc.H) return;
+
+        const uint t_start  = b * 64u;
+        const uint t_end    = min(pc.L, t_start + 64u);
+        const uint count    = (t_end > t_start) ? (t_end - t_start) : 0u;
+        const float km      = K_mean[h * 128u + d];
+        const float vsc127  = (V_scale[h * 128u + d] / pc.v_unscale) * 127.0;
+        const float vinv    = (vsc127 > 0.0) ? (1.0 / vsc127) : 0.0;
+        const uint head_off = h * pc.L * 128u;
+
+        // 1) Pack V_i8 for this block b (16 groups of 4 tokens)
+        const uint v_blk_off = (h * pc.NB + b) * 16u * 128u;
+        for (uint c4 = 0u; c4 < 16u; ++c4) {
+            uint t0 = t_start + c4 * 4u;
+            uint packed = 0u;
+            for (uint k = 0u; k < 4u; ++k) {
+                uint t = t0 + k;
+                int q = 0;
+                if (t < pc.L) q = clamp(int(roundEven(float(V_head[head_off + t * 128u + d]) * vinv)), -127, 127);
+                packed |= (uint(q) & 0xFFu) << (k * 8u);
+            }
+            V_i8[v_blk_off + c4 * 128u + d] = int(packed);
+        }
+
+        // 2) K-smoothing + block max + K_coarse + K_i8
+        float local_max = 0.0, sum_k = 0.0;
+        for (uint t = t_start; t < t_end; ++t) {
+            float kv  = float(K_rope[head_off + t * 128u + d]) - km;
+            local_max = max(local_max, abs(kv));
+            sum_k    += kv;
+        }
+        K_coarse[(h * pc.NB + b) * 128u + d] = (count > 0u) ? (sum_k / float(count)) : 0.0;
+
+        float amax = reduce_max_128(local_max);
+        float ksc  = (amax > 0.0) ? (amax / 127.0) : 1.0;
+        float kinv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+        if (d == 0u) K_scale[h * pc.NB + b] = ksc;
+
+        uint lane4 = gl_SubgroupInvocationID & ~3u;
+        for (uint t = t_start; t < t_end; ++t) {
+            float kv = float(K_rope[head_off + t * 128u + d]) - km;
+            int q    = clamp(int(roundEven(kv * kinv)), -127, 127);
+            int q0   = subgroupShuffle(q, lane4 + 0u);
+            int q1   = subgroupShuffle(q, lane4 + 1u);
+            int q2   = subgroupShuffle(q, lane4 + 2u);
+            int q3   = subgroupShuffle(q, lane4 + 3u);
+            if ((d & 3u) == 0u) {
+                uint packed = (uint(q0) & 0xFFu) |
+                              ((uint(q1) & 0xFFu) << 8) |
+                              ((uint(q2) & 0xFFu) << 16) |
+                              ((uint(q3) & 0xFFu) << 24);
+                K_i8[(h * pc.L + t) * 32u + (d >> 2)] = int(packed);
+            }
+        }
+    }
+}

@@ -1,0 +1,80 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// H3-Navi-VAE: QK-RMSNorm (no affine, eps=1e-5) + Half-Split 3D RoPE (rot_dim=48, head_dim=64)
+// Input:  QKV_f16 [L, 32 heads, 3 (Q/K/V), 64]
+//         PE      [L, 24, 2, 2] (pe[(row*24 + k)*4 + 0] = cos, +2 = sin)
+// Output: Q_h, K_h, V_h [32 heads, L, 64] FP16
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer BufQKV { float16_t QKV[]; };
+layout(std430, binding = 1) readonly  buffer BufPE  { float     PE[]; };
+layout(std430, binding = 2) writeonly buffer BufQ   { float16_t Q_out[]; };
+layout(std430, binding = 3) writeonly buffer BufK   { float16_t K_out[]; };
+layout(std430, binding = 4) writeonly buffer BufV   { float16_t V_out[]; };
+
+layout(push_constant) uniform PC {
+    uint  L;
+    float eps;
+} pc;
+
+shared float s_q[64];
+shared float s_k[64];
+shared float s_red[2];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint h   = gl_WorkGroupID.y; // 0..31
+    if (row >= pc.L) return;
+
+    const uint d    = gl_LocalInvocationID.x; // 0..63
+    const uint wave = d >> 5;                 // 0 or 1
+    const uint lane = d & 31u;
+
+    const uint in_base = (row * 32u + h) * 192u;
+    float qv = float(QKV[in_base +   0u + d]);
+    float kv = float(QKV[in_base +  64u + d]);
+    float vv = float(QKV[in_base + 128u + d]);
+
+    // RMSNorm Q (64 elems across 2 waves)
+    float qsq = subgroupAdd(qv * qv);
+    if (lane == 0u) s_red[wave] = qsq;
+    barrier();
+    float q_inv = inversesqrt((s_red[0] + s_red[1]) / 64.0 + pc.eps);
+    s_q[d] = qv * q_inv;
+
+    // RMSNorm K
+    float ksq = subgroupAdd(kv * kv);
+    barrier();
+    if (lane == 0u) s_red[wave] = ksq;
+    barrier();
+    float k_inv = inversesqrt((s_red[0] + s_red[1]) / 64.0 + pc.eps);
+    s_k[d] = kv * k_inv;
+    barrier();
+
+    // Half-split RoPE on dims [0..47] (pairs (k, k+24) for k in 0..23), dims [48..63] untouched
+    float q_fin = s_q[d];
+    float k_fin = s_k[d];
+    if (d < 48u) {
+        uint k   = (d < 24u) ? d : (d - 24u);
+        uint p_i = (row * 24u + k) * 4u;
+        float c  = PE[p_i + 0u];
+        float s  = PE[p_i + 2u];
+        float q0 = s_q[k], q1 = s_q[k + 24u];
+        float k0 = s_k[k], k1 = s_k[k + 24u];
+        if (d < 24u) {
+            q_fin = q0 * c - q1 * s;
+            k_fin = k0 * c - k1 * s;
+        } else {
+            q_fin = q0 * s + q1 * c;
+            k_fin = k0 * s + k1 * c;
+        }
+    }
+
+    const uint out_idx = (h * pc.L + row) * 64u + d;
+    Q_out[out_idx] = float16_t(q_fin);
+    K_out[out_idx] = float16_t(k_fin);
+    V_out[out_idx] = float16_t(vv);
+}

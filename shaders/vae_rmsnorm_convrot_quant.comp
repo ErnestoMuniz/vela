@@ -1,0 +1,134 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// H3-Navi-VAE: Fused [Optional RMSNorm] + ConvRot H256 + Per-Row INT8 Quantize for D=2048!
+// 1 workgroup per token row, 256 threads = 8 waves of 32 lanes (1 wave per 256-elem ConvRot group!).
+// mode=0: RMSNorm(X, NormW, eps) + ConvRot H256 + INT8 Quantize
+// mode=1: ConvRot H256 + INT8 Quantize directly on X (for post-attention input to to_out!)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufX      { float X[]; };
+layout(std430, binding = 1) readonly buffer BufNormW  { float NormW[]; };
+layout(std430, binding = 2) writeonly buffer BufOutQ  { int   Out_q[]; }; // [L, 512] packed i8x4
+layout(std430, binding = 3) writeonly buffer BufOutSc { float Out_sc[]; }; // [L]
+
+layout(push_constant) uniform PC {
+    uint  L;
+    uint  mode; // 0 = RMSNorm + ConvRot + Quant, 1 = ConvRot + Quant only
+    float eps;
+} pc;
+
+shared float s_red[8];
+shared float s_rot[2048];
+
+float convrot_h4(float a, float b, float c, float d, uint idx) {
+    a = (idx == 3u) ? -a : a;
+    b = (idx == 2u) ? -b : b;
+    c = (idx == 1u) ? -c : c;
+    d = (idx == 0u) ? -d : d;
+    return ((a + b) + c) + d;
+}
+
+void rotate_h256(inout float v[8], uint lane) {
+    for (uint stride = 1u; stride <= 4u; stride *= 4u) {
+        uint base = lane & ~(3u * stride);
+        uint idx  = (lane / stride) & 3u;
+        for (int j = 0; j < 8; ++j) {
+            float a = subgroupShuffle(v[j], base);
+            float b = subgroupShuffle(v[j], base + stride);
+            float c = subgroupShuffle(v[j], base + 2u * stride);
+            float d = subgroupShuffle(v[j], base + 3u * stride);
+            v[j] = convrot_h4(a, b, c, d, idx);
+        }
+    }
+    uint l16 = lane & 15u;
+    uint hi  = lane >> 4; // 0 or 1
+    for (int j = 0; j < 8; j += 2) {
+        float a = subgroupShuffle(v[j],     l16);
+        float b = subgroupShuffle(v[j],     l16 + 16u);
+        float c = subgroupShuffle(v[j + 1], l16);
+        float d = subgroupShuffle(v[j + 1], l16 + 16u);
+        v[j]     = convrot_h4(a, b, c, d, hi);
+        v[j + 1] = convrot_h4(a, b, c, d, 2u + hi);
+    }
+    for (int j = 0; j < 2; ++j) {
+        float a = v[j], b = v[j + 2], c = v[j + 4], d = v[j + 6];
+        v[j + 0] = convrot_h4(a, b, c, d, 0u);
+        v[j + 2] = convrot_h4(a, b, c, d, 1u);
+        v[j + 4] = convrot_h4(a, b, c, d, 2u);
+        v[j + 6] = convrot_h4(a, b, c, d, 3u);
+    }
+}
+
+void main() {
+    const uint row  = gl_WorkGroupID.x;
+    if (row >= pc.L) return;
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint wave = tid >> 5;  // 0..7 -> group index in [0..7]
+    const uint lane = tid & 31u; // 0..31
+
+    const uint base_row = row * 2048u;
+    float v[8];
+    float sq = 0.0;
+    for (uint j = 0u; j < 8u; ++j) {
+        uint col = wave * 256u + j * 32u + lane;
+        float val = X[base_row + col];
+        v[j] = val;
+        sq += val * val;
+    }
+
+    float rms_scale = 1.0;
+    if (pc.mode == 0u) {
+        sq = subgroupAdd(sq);
+        if (lane == 0u) s_red[wave] = sq;
+        barrier();
+        if (wave == 0u) {
+            float tot = subgroupAdd(lane < 8u ? s_red[lane] : 0.0);
+            if (lane == 0u) s_red[0] = inversesqrt(tot / 2048.0 + pc.eps);
+        }
+        barrier();
+        rms_scale = s_red[0];
+        for (uint j = 0u; j < 8u; ++j) {
+            uint col = wave * 256u + j * 32u + lane;
+            v[j] = v[j] * rms_scale * NormW[col] * (1.0 / 16.0);
+        }
+    } else {
+        for (uint j = 0u; j < 8u; ++j) v[j] *= (1.0 / 16.0);
+    }
+
+    // In-register 256-point ConvRot (exact match with sd_convrot::rotate_h256!)
+    rotate_h256(v, lane);
+
+    float amax = 0.0;
+    for (uint j = 0u; j < 8u; ++j) {
+        uint col = wave * 256u + j * 32u + lane;
+        s_rot[col] = v[j];
+        amax = max(amax, abs(v[j]));
+    }
+    amax = subgroupMax(amax);
+    if (lane == 0u) s_red[wave] = amax;
+    barrier();
+    if (wave == 0u) {
+        float mx = subgroupMax(lane < 8u ? s_red[lane] : 0.0);
+        if (lane == 0u) s_red[0] = mx / 127.0;
+    }
+    barrier();
+
+    float scale = s_red[0];
+    float inv_s = (scale > 0.0) ? (1.0 / scale) : 0.0;
+    if (tid == 0u) Out_sc[row] = scale;
+
+    // Pack 2048 int8s -> 512 int32s (2 words per thread!)
+    const uint out_base = row * 512u;
+    for (uint w = 0u; w < 2u; ++w) {
+        uint wid = tid * 2u + w;
+        uint c0  = wid * 4u;
+        int q0 = clamp(int(round(s_rot[c0 + 0u] * inv_s)), -127, 127);
+        int q1 = clamp(int(round(s_rot[c0 + 1u] * inv_s)), -127, 127);
+        int q2 = clamp(int(round(s_rot[c0 + 2u] * inv_s)), -127, 127);
+        int q3 = clamp(int(round(s_rot[c0 + 3u] * inv_s)), -127, 127);
+        Out_q[out_base + wid] = (q0 & 0xFF) | ((q1 & 0xFF) << 8) | ((q2 & 0xFF) << 16) | ((q3 & 0xFF) << 24);
+    }
+}

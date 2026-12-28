@@ -1,0 +1,151 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// H3-Navi v2 DiT: Fused RMSNorm + AdaLN(shift, scale) + ConvRot H256 + Per-Row INT8 Quantize!
+// D = 5376 (= 21 * 256). 1 workgroup per token row, 256 threads = 8 waves of 32 lanes.
+// Uses 21.5 KB LDS for global per-row amax + coalesced int8x4 packing!
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufX      { float X[]; };
+layout(std430, binding = 1) readonly buffer BufNormW  { float NormW[]; };
+layout(std430, binding = 2) readonly buffer BufMods   { float Mods[]; };
+layout(std430, binding = 3) readonly buffer BufTokMod { uint  TokMod[]; };
+layout(std430, binding = 4) writeonly buffer BufAq    { int   A_q[]; };     // [M, 5376/4]
+layout(std430, binding = 5) writeonly buffer BufAsc   { float A_scale[]; }; // [M]
+
+layout(push_constant) uniform PC {
+    uint  M;
+    uint  D;
+    float eps;
+    uint  mod_pair; // 0 = MSA (slots 0,1), 1 = MLP (slots 3,4), 2 = NO AdaLN (token_refiner)
+} pc;
+
+shared float s_red[8];
+shared float s_rot[5376];
+
+float convrot_h4(float a, float b, float c, float d, uint idx) {
+    a = (idx == 3u) ? -a : a;
+    b = (idx == 2u) ? -b : b;
+    c = (idx == 1u) ? -c : c;
+    d = (idx == 0u) ? -d : d;
+    return ((a + b) + c) + d;
+}
+
+void rotate_h256(inout float v[8], uint lane) {
+    for (uint stride = 1u; stride <= 4u; stride *= 4u) {
+        uint base = lane & ~(3u * stride);
+        uint idx  = (lane / stride) & 3u;
+        for (int j = 0; j < 8; ++j) {
+            float a = subgroupShuffle(v[j], base);
+            float b = subgroupShuffle(v[j], base + stride);
+            float c = subgroupShuffle(v[j], base + 2u * stride);
+            float d = subgroupShuffle(v[j], base + 3u * stride);
+            v[j] = convrot_h4(a, b, c, d, idx);
+        }
+    }
+    uint l16 = lane & 15u;
+    uint hi  = lane >> 4;
+    for (int j = 0; j < 8; j += 2) {
+        float a = subgroupShuffle(v[j],     l16);
+        float b = subgroupShuffle(v[j],     l16 + 16u);
+        float c = subgroupShuffle(v[j + 1], l16);
+        float d = subgroupShuffle(v[j + 1], l16 + 16u);
+        v[j]     = convrot_h4(a, b, c, d, hi);
+        v[j + 1] = convrot_h4(a, b, c, d, 2u + hi);
+    }
+    for (int j = 0; j < 2; ++j) {
+        float a = v[j], b = v[j + 2], c = v[j + 4], d = v[j + 6];
+        v[j + 0] = convrot_h4(a, b, c, d, 0u);
+        v[j + 2] = convrot_h4(a, b, c, d, 1u);
+        v[j + 4] = convrot_h4(a, b, c, d, 2u);
+        v[j + 6] = convrot_h4(a, b, c, d, 3u);
+    }
+}
+
+void main() {
+    const uint m = gl_WorkGroupID.x;
+    if (m >= pc.M) return;
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+
+    const uint D       = pc.D;        // 5376
+    const uint n_grp   = D >> 8;      // 21
+    const uint x_off   = m * D;
+
+    // Pass 1: RMSNorm sum of squares
+    float sq = 0.0;
+    for (uint grp = wave; grp < n_grp; grp += 8u) {
+        uint gbase = grp * 256u + lane;
+        for (uint j = 0u; j < 8u; ++j) {
+            float val = X[x_off + gbase + j * 32u];
+            sq += val * val;
+        }
+    }
+    sq = subgroupAdd(sq);
+    if (lane == 0u) s_red[wave] = sq;
+    barrier();
+    if (wave == 0u) {
+        float tot = subgroupAdd(lane < 8u ? s_red[lane] : 0.0);
+        if (lane == 0u) s_red[0] = inversesqrt(tot / float(D) + pc.eps);
+    }
+    barrier();
+    const float inv_rms = s_red[0];
+
+    uint shift_off = 0u, scale_off = 0u;
+    const bool use_adaln = (pc.mod_pair < 2u);
+    if (use_adaln) {
+        uint row = TokMod[m];
+        uint base_slot = (pc.mod_pair == 0u) ? 0u : 3u;
+        shift_off = (row * 6u + base_slot + 0u) * D;
+        scale_off = (row * 6u + base_slot + 1u) * D;
+    }
+
+    // Pass 2: Normalize + AdaLN + ConvRot H256 -> s_rot & per-row amax
+    float amax = 0.0;
+    for (uint grp = wave; grp < n_grp; grp += 8u) {
+        uint gbase = grp * 256u + lane;
+        float v[8];
+        for (uint j = 0u; j < 8u; ++j) {
+            uint col = gbase + j * 32u;
+            float val = X[x_off + col] * inv_rms * NormW[col];
+            if (use_adaln) {
+                val = fma(val, 1.0 + Mods[scale_off + col], Mods[shift_off + col]);
+            }
+            v[j] = val * (1.0 / 16.0);
+        }
+        rotate_h256(v, lane);
+        for (uint j = 0u; j < 8u; ++j) {
+            uint col = gbase + j * 32u;
+            s_rot[col] = v[j];
+            amax = max(amax, abs(v[j]));
+        }
+    }
+
+    amax = subgroupMax(amax);
+    if (lane == 0u) s_red[wave] = amax;
+    barrier();
+    if (wave == 0u) {
+        float mx = subgroupMax(lane < 8u ? s_red[lane] : 0.0);
+        if (lane == 0u) s_red[0] = (mx > 0.0) ? (mx / 127.0) : 1.0;
+    }
+    barrier();
+
+    const float scale = s_red[0];
+    const float inv_s = (scale > 0.0) ? (1.0 / scale) : 0.0;
+    if (tid == 0u) A_scale[m] = scale;
+
+    // Pass 3: Pack D int8s -> D/4 int32s
+    const uint n_words  = D >> 2;
+    const uint out_base = m * n_words;
+    for (uint wid = tid; wid < n_words; wid += 256u) {
+        uint c0 = wid * 4u;
+        int q0 = clamp(int(roundEven(s_rot[c0 + 0u] * inv_s)), -127, 127);
+        int q1 = clamp(int(roundEven(s_rot[c0 + 1u] * inv_s)), -127, 127);
+        int q2 = clamp(int(roundEven(s_rot[c0 + 2u] * inv_s)), -127, 127);
+        int q3 = clamp(int(roundEven(s_rot[c0 + 3u] * inv_s)), -127, 127);
+        A_q[out_base + wid] = (q0 & 0xFF) | ((q1 & 0xFF) << 8) | ((q2 & 0xFF) << 16) | ((q3 & 0xFF) << 24);
+    }
+}

@@ -1,0 +1,292 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+// SOL-Sage2-RDNA2: FULL-INT8 Block-Sparse Flash Attention (BOTH Q*K^T AND P*V on v_dot4c_i32_i8!)
+//  - Q_i8:    ivec4[H, L, 8]       (128 signed int8 per token)
+//  - Q_scale: float[H, L]          (per-token Q scale * 1/sqrt(128))
+//  - K_i8:    ivec4[H, L, 8]       (128 signed int8 per token, K-smoothed)
+//  - K_scale: float[H, NB]         (per-block-64 K scale)
+//  - V_i8:    int32[H, NB, 16, 128] (4 consecutive tokens packed per int32 along Bc=64, per-channel quantized!)
+//  - V_scale: float[H, 128]        (per-channel V scale / 127.0)
+//  - RouteList / RouteCount: SOL sparse block routing
+//  - Out:     float[H, L, 128]
+//
+// LDS footprint:
+//   sQ: 32*68*4 = 8.7 KB
+//   sK: 32*68*4 = 8.7 KB
+//   sP: 16*68*4 = 4.35 KB
+//   sV: 16*132*4 = 8.45 KB
+//   TOTAL = 30.2 KB (fits 2 workgroups/CU!)
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufQ   { ivec4 Q_i8[]; };
+layout(std430, binding = 1) readonly buffer BufQs  { float Q_scale[]; };
+layout(std430, binding = 2) readonly buffer BufK   { ivec4 K_i8[]; };
+layout(std430, binding = 3) readonly buffer BufKs  { float K_scale[]; };
+layout(std430, binding = 4) readonly buffer BufV   { ivec4 V_i8[]; };   // [H, NB, 16, 32] ivec4 (= 128 ints)
+layout(std430, binding = 5) readonly buffer BufVs  { float V_scale[]; }; // [H, 128] (pre-divided by 127.0)
+layout(std430, binding = 6) readonly buffer BufRL  { uint  RouteList[]; };
+layout(std430, binding = 7) readonly buffer BufRC  { uint  RouteCount[]; };
+layout(std430, binding = 8) writeonly buffer BufO  { float Out[]; };
+
+layout(push_constant) uniform PC {
+    uint H;
+    uint L;
+    uint NB;
+    uint max_routes;
+    uint h_offset;
+} pc;
+
+shared int sQ[32][68];   // [d4=32][br=64+4]
+shared int sK[32][68];   // [d4=32][bc=64+4]
+shared int sP[16][68];   // [c4=16][br=64+4] (4 quantized P values in [0..127] packed per int32!)
+shared int sV[16][132];  // [c4=16][d=128+4] (4 consecutive tokens' V packed per int32!)
+
+void main() {
+    const uint tx  = gl_LocalInvocationID.x; // 0..15
+    const uint ty  = gl_LocalInvocationID.y; // 0..15
+    const uint tid = ty * 16u + tx;          // 0..255
+
+    const uint qb = gl_WorkGroupID.x;
+    const uint h  = gl_WorkGroupID.y + pc.h_offset;
+
+    const uint q_base = qb * 64u;
+    const uint r0     = ty * 4u;
+    const uint c0     = tx * 4u;
+    const uint d0     = tx * 8u;
+
+    const uint head_q_ivec4 = h * pc.L * 8u;
+    for (uint l = 0u; l < 2u; ++l) {
+        uint idx = tid + l * 256u;
+        uint lr  = idx >> 3;
+        uint ld8 = idx & 7u;
+        uint gr  = q_base + lr;
+        ivec4 v  = (gr < pc.L) ? Q_i8[head_q_ivec4 + gr * 8u + ld8] : ivec4(0);
+        uint d4  = ld8 * 4u;
+        sQ[d4 + 0u][lr] = v.x;
+        sQ[d4 + 1u][lr] = v.y;
+        sQ[d4 + 2u][lr] = v.z;
+        sQ[d4 + 3u][lr] = v.w;
+    }
+
+    float q_sc[4];
+    for (uint i = 0u; i < 4u; ++i) {
+        uint gr = q_base + r0 + i;
+        q_sc[i] = (gr < pc.L) ? Q_scale[h * pc.L + gr] : 0.0;
+    }
+
+    barrier();
+
+    float m_i[4];
+    float l_i[4];
+    float O_acc[4][8];
+    for (uint i = 0u; i < 4u; ++i) {
+        m_i[i] = -1e30;
+        l_i[i] = 0.0;
+        for (uint d = 0u; d < 8u; ++d) O_acc[i][d] = 0.0;
+    }
+
+    const uint rc_raw   = RouteCount[h * pc.NB + qb];
+    const bool is_dense = (rc_raw == 0xFFFFFFFFu);
+    const uint n_blocks = is_dense ? pc.NB : rc_raw;
+    const uint rl_base  = (h * pc.NB + qb) * pc.max_routes;
+    const uint head_v_blk = h * pc.NB * 512u; // 16 * 32 ivec4 per block
+
+    for (uint bi = 0u; bi < n_blocks; ++bi) {
+        const uint kb     = is_dense ? bi : RouteList[rl_base + bi];
+        const uint k_base = kb * 64u;
+        const float k_sc  = K_scale[h * pc.NB + kb];
+
+        // 1) Load K_i8[kb] (512 ivec4 -> 2/thread) AND V_i8[kb] (512 ivec4 -> 2/thread, 100% coalesced!)
+        for (uint l = 0u; l < 2u; ++l) {
+            uint idx = tid + l * 256u;
+            uint lc  = idx >> 3;
+            uint ld8 = idx & 7u;
+            uint gc  = k_base + lc;
+            ivec4 v  = (gc < pc.L) ? K_i8[head_q_ivec4 + gc * 8u + ld8] : ivec4(0);
+            uint d4  = ld8 * 4u;
+            sK[d4 + 0u][lc] = v.x;
+            sK[d4 + 1u][lc] = v.y;
+            sK[d4 + 2u][lc] = v.z;
+            sK[d4 + 3u][lc] = v.w;
+        }
+        {
+            uint v_base = head_v_blk + kb * 512u;
+            for (uint l = 0u; l < 2u; ++l) {
+                uint idx = tid + l * 256u;
+                uint c4  = idx >> 5;       // 0..15
+                uint d32 = idx & 31u;      // 0..31 (ivec4 along D=128)
+                ivec4 vv = V_i8[v_base + idx];
+                uint dd  = d32 * 4u;
+                sV[c4][dd + 0u] = vv.x;
+                sV[c4][dd + 1u] = vv.y;
+                sV[c4][dd + 2u] = vv.z;
+                sV[c4][dd + 3u] = vv.w;
+            }
+        }
+        barrier();
+
+        // 2) Q * K^T in INT8 via v_dot4c_i32_i8
+        int S_i[4][4];
+        for (uint i = 0u; i < 4u; ++i)
+            for (uint j = 0u; j < 4u; ++j)
+                S_i[i][j] = 0;
+
+        for (uint d4 = 0u; d4 < 32u; ++d4) {
+            int q0 = sQ[d4][r0 + 0u];
+            int q1 = sQ[d4][r0 + 1u];
+            int q2 = sQ[d4][r0 + 2u];
+            int q3 = sQ[d4][r0 + 3u];
+
+            int k0 = sK[d4][c0 + 0u];
+            int k1 = sK[d4][c0 + 1u];
+            int k2 = sK[d4][c0 + 2u];
+            int k3 = sK[d4][c0 + 3u];
+
+            S_i[0][0] = dotPacked4x8EXT(q0, k0) + S_i[0][0];
+            S_i[0][1] = dotPacked4x8EXT(q0, k1) + S_i[0][1];
+            S_i[0][2] = dotPacked4x8EXT(q0, k2) + S_i[0][2];
+            S_i[0][3] = dotPacked4x8EXT(q0, k3) + S_i[0][3];
+
+            S_i[1][0] = dotPacked4x8EXT(q1, k0) + S_i[1][0];
+            S_i[1][1] = dotPacked4x8EXT(q1, k1) + S_i[1][1];
+            S_i[1][2] = dotPacked4x8EXT(q1, k2) + S_i[1][2];
+            S_i[1][3] = dotPacked4x8EXT(q1, k3) + S_i[1][3];
+
+            S_i[2][0] = dotPacked4x8EXT(q2, k0) + S_i[2][0];
+            S_i[2][1] = dotPacked4x8EXT(q2, k1) + S_i[2][1];
+            S_i[2][2] = dotPacked4x8EXT(q2, k2) + S_i[2][2];
+            S_i[2][3] = dotPacked4x8EXT(q2, k3) + S_i[2][3];
+
+            S_i[3][0] = dotPacked4x8EXT(q3, k0) + S_i[3][0];
+            S_i[3][1] = dotPacked4x8EXT(q3, k1) + S_i[3][1];
+            S_i[3][2] = dotPacked4x8EXT(q3, k2) + S_i[3][2];
+            S_i[3][3] = dotPacked4x8EXT(q3, k3) + S_i[3][3];
+        }
+
+        // 3) Online softmax + quantize P relative to BLOCK-LOCAL row_max (NOT global m_new!)
+        //    so every block uses full [0..127] dynamic range, then rescale block PV by exp(row_max - m_new)!
+        float blk_scale[4];
+        for (uint i = 0u; i < 4u; ++i) {
+            float sc = q_sc[i] * k_sc;
+            float s0 = (k_base + c0 + 0u < pc.L) ? float(S_i[i][0]) * sc : -1e30;
+            float s1 = (k_base + c0 + 1u < pc.L) ? float(S_i[i][1]) * sc : -1e30;
+            float s2 = (k_base + c0 + 2u < pc.L) ? float(S_i[i][2]) * sc : -1e30;
+            float s3 = (k_base + c0 + 3u < pc.L) ? float(S_i[i][3]) * sc : -1e30;
+
+            float local_max = max(max(s0, s1), max(s2, s3));
+            float row_max   = subgroupClusteredMax(local_max, 16u);
+            float m_new     = max(m_i[i], row_max);
+            float alpha     = exp(m_i[i] - m_new);
+            float beta      = exp(row_max - m_new);
+            blk_scale[i]    = beta;
+
+            // Local probabilities in [0, 1] relative to row_max -> full 7-bit precision!
+            float p0 = exp(s0 - row_max);
+            float p1 = exp(s1 - row_max);
+            float p2 = exp(s2 - row_max);
+            float p3 = exp(s3 - row_max);
+
+            float row_sum = subgroupClusteredAdd((p0 + p1) + (p2 + p3), 16u);
+            l_i[i] = l_i[i] * alpha + row_sum * beta;
+            m_i[i] = m_new;
+
+            for (uint d = 0u; d < 8u; ++d) O_acc[i][d] *= alpha;
+
+            // Pack 4 local P values (in [0, 127]) into one int32!
+            uint u0 = uint(clamp(round(p0 * 127.0), 0.0, 127.0));
+            uint u1 = uint(clamp(round(p1 * 127.0), 0.0, 127.0));
+            uint u2 = uint(clamp(round(p2 * 127.0), 0.0, 127.0));
+            uint u3 = uint(clamp(round(p3 * 127.0), 0.0, 127.0));
+            sP[tx][r0 + i] = int(u0 | (u1 << 8) | (u2 << 16) | (u3 << 24));
+        }
+
+        barrier();
+
+        // 4) P * V in PURE INT8 via v_dot4c_i32_i8! (16 iterations x 32 DP4As = 512 DP4As/thread!)
+        int pv_i[4][8];
+        for (uint i = 0u; i < 4u; ++i)
+            for (uint d = 0u; d < 8u; ++d)
+                pv_i[i][d] = 0;
+
+        for (uint c4 = 0u; c4 < 16u; ++c4) {
+            int p0 = sP[c4][r0 + 0u];
+            int p1 = sP[c4][r0 + 1u];
+            int p2 = sP[c4][r0 + 2u];
+            int p3 = sP[c4][r0 + 3u];
+
+            int v0 = sV[c4][d0 + 0u];
+            int v1 = sV[c4][d0 + 1u];
+            int v2 = sV[c4][d0 + 2u];
+            int v3 = sV[c4][d0 + 3u];
+            int v4 = sV[c4][d0 + 4u];
+            int v5 = sV[c4][d0 + 5u];
+            int v6 = sV[c4][d0 + 6u];
+            int v7 = sV[c4][d0 + 7u];
+
+            pv_i[0][0] = dotPacked4x8EXT(p0, v0) + pv_i[0][0];
+            pv_i[0][1] = dotPacked4x8EXT(p0, v1) + pv_i[0][1];
+            pv_i[0][2] = dotPacked4x8EXT(p0, v2) + pv_i[0][2];
+            pv_i[0][3] = dotPacked4x8EXT(p0, v3) + pv_i[0][3];
+            pv_i[0][4] = dotPacked4x8EXT(p0, v4) + pv_i[0][4];
+            pv_i[0][5] = dotPacked4x8EXT(p0, v5) + pv_i[0][5];
+            pv_i[0][6] = dotPacked4x8EXT(p0, v6) + pv_i[0][6];
+            pv_i[0][7] = dotPacked4x8EXT(p0, v7) + pv_i[0][7];
+
+            pv_i[1][0] = dotPacked4x8EXT(p1, v0) + pv_i[1][0];
+            pv_i[1][1] = dotPacked4x8EXT(p1, v1) + pv_i[1][1];
+            pv_i[1][2] = dotPacked4x8EXT(p1, v2) + pv_i[1][2];
+            pv_i[1][3] = dotPacked4x8EXT(p1, v3) + pv_i[1][3];
+            pv_i[1][4] = dotPacked4x8EXT(p1, v4) + pv_i[1][4];
+            pv_i[1][5] = dotPacked4x8EXT(p1, v5) + pv_i[1][5];
+            pv_i[1][6] = dotPacked4x8EXT(p1, v6) + pv_i[1][6];
+            pv_i[1][7] = dotPacked4x8EXT(p1, v7) + pv_i[1][7];
+
+            pv_i[2][0] = dotPacked4x8EXT(p2, v0) + pv_i[2][0];
+            pv_i[2][1] = dotPacked4x8EXT(p2, v1) + pv_i[2][1];
+            pv_i[2][2] = dotPacked4x8EXT(p2, v2) + pv_i[2][2];
+            pv_i[2][3] = dotPacked4x8EXT(p2, v3) + pv_i[2][3];
+            pv_i[2][4] = dotPacked4x8EXT(p2, v4) + pv_i[2][4];
+            pv_i[2][5] = dotPacked4x8EXT(p2, v5) + pv_i[2][5];
+            pv_i[2][6] = dotPacked4x8EXT(p2, v6) + pv_i[2][6];
+            pv_i[2][7] = dotPacked4x8EXT(p2, v7) + pv_i[2][7];
+
+            pv_i[3][0] = dotPacked4x8EXT(p3, v0) + pv_i[3][0];
+            pv_i[3][1] = dotPacked4x8EXT(p3, v1) + pv_i[3][1];
+            pv_i[3][2] = dotPacked4x8EXT(p3, v2) + pv_i[3][2];
+            pv_i[3][3] = dotPacked4x8EXT(p3, v3) + pv_i[3][3];
+            pv_i[3][4] = dotPacked4x8EXT(p3, v4) + pv_i[3][4];
+            pv_i[3][5] = dotPacked4x8EXT(p3, v5) + pv_i[3][5];
+            pv_i[3][6] = dotPacked4x8EXT(p3, v6) + pv_i[3][6];
+            pv_i[3][7] = dotPacked4x8EXT(p3, v7) + pv_i[3][7];
+        }
+
+        for (uint i = 0u; i < 4u; ++i) {
+            float bs = blk_scale[i];
+            for (uint d = 0u; d < 8u; ++d)
+                O_acc[i][d] += float(pv_i[i][d]) * bs;
+        }
+
+        barrier();
+    }
+
+    // 5) Finalize: multiply by V_scale[h, d] / l_i[i]
+    float v_sc[8];
+    for (uint d = 0u; d < 8u; ++d) v_sc[d] = V_scale[h * 128u + d0 + d];
+
+    const uint head_o = h * pc.L * 128u;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint gr = q_base + r0 + i;
+        if (gr < pc.L) {
+            float inv_l = 1.0 / max(l_i[i], 1e-20);
+            uint base = head_o + gr * 128u + d0;
+            for (uint d = 0u; d < 8u; ++d) {
+                Out[base + d] = O_acc[i][d] * (v_sc[d] * inv_l);
+            }
+        }
+    }
+}

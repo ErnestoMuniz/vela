@@ -1,0 +1,118 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// H3-Navi v2 DiT: Fused SwiGLU(FP16 [M, 2*14336] * in_scale) + ConvRot H256 + Per-Row INT8 Quantize!
+// 1 workgroup per token row, 256 threads = 8 waves (56 groups of 256 = 7 iters/wave).
+// LDS = 57.3 KB <= 64 KB on RDNA2!
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufIn   { float16_t In[]; };      // [M, 2*FFN]
+layout(std430, binding = 1) writeonly buffer BufAq  { int       A_q[]; };     // [M, FFN/4]
+layout(std430, binding = 2) writeonly buffer BufAsc { float     A_scale[]; }; // [M]
+
+layout(push_constant) uniform PC {
+    uint  M;
+    uint  FFN;
+    float in_scale; // 128.0 (unscales fc1's 1/128 FP16 range protection!)
+} pc;
+
+shared float s_red[8];
+shared float s_rot[14336];
+
+float convrot_h4(float a, float b, float c, float d, uint idx) {
+    a = (idx == 3u) ? -a : a;
+    b = (idx == 2u) ? -b : b;
+    c = (idx == 1u) ? -c : c;
+    d = (idx == 0u) ? -d : d;
+    return ((a + b) + c) + d;
+}
+
+void rotate_h256(inout float v[8], uint lane) {
+    for (uint stride = 1u; stride <= 4u; stride *= 4u) {
+        uint base = lane & ~(3u * stride);
+        uint idx  = (lane / stride) & 3u;
+        for (int j = 0; j < 8; ++j) {
+            float a = subgroupShuffle(v[j], base);
+            float b = subgroupShuffle(v[j], base + stride);
+            float c = subgroupShuffle(v[j], base + 2u * stride);
+            float d = subgroupShuffle(v[j], base + 3u * stride);
+            v[j] = convrot_h4(a, b, c, d, idx);
+        }
+    }
+    uint l16 = lane & 15u;
+    uint hi  = lane >> 4;
+    for (int j = 0; j < 8; j += 2) {
+        float a = subgroupShuffle(v[j],     l16);
+        float b = subgroupShuffle(v[j],     l16 + 16u);
+        float c = subgroupShuffle(v[j + 1], l16);
+        float d = subgroupShuffle(v[j + 1], l16 + 16u);
+        v[j]     = convrot_h4(a, b, c, d, hi);
+        v[j + 1] = convrot_h4(a, b, c, d, 2u + hi);
+    }
+    for (int j = 0; j < 2; ++j) {
+        float a = v[j], b = v[j + 2], c = v[j + 4], d = v[j + 6];
+        v[j + 0] = convrot_h4(a, b, c, d, 0u);
+        v[j + 2] = convrot_h4(a, b, c, d, 1u);
+        v[j + 4] = convrot_h4(a, b, c, d, 2u);
+        v[j + 6] = convrot_h4(a, b, c, d, 3u);
+    }
+}
+
+void main() {
+    const uint m = gl_WorkGroupID.x;
+    if (m >= pc.M) return;
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+
+    const uint FFN     = pc.FFN;     // 14336
+    const uint n_grp   = FFN >> 8;   // 56
+    const uint in_base = m * (FFN * 2u);
+    const float sc     = pc.in_scale;
+
+    float amax = 0.0;
+    for (uint grp = wave; grp < n_grp; grp += 8u) {
+        uint gbase = grp * 256u + lane;
+        float v[8];
+        for (uint j = 0u; j < 8u; ++j) {
+            uint col = gbase + j * 32u;
+            float g  = float(In[in_base + col]) * sc;
+            float u  = float(In[in_base + FFN + col]) * sc;
+            v[j]     = (g / (1.0 + exp(-g))) * u * (1.0 / 16.0);
+        }
+        rotate_h256(v, lane);
+        for (uint j = 0u; j < 8u; ++j) {
+            uint col = gbase + j * 32u;
+            s_rot[col] = v[j];
+            amax = max(amax, abs(v[j]));
+        }
+    }
+
+    amax = subgroupMax(amax);
+    if (lane == 0u) s_red[wave] = amax;
+    barrier();
+    if (wave == 0u) {
+        float mx = subgroupMax(lane < 8u ? s_red[lane] : 0.0);
+        if (lane == 0u) s_red[0] = (mx > 0.0) ? (mx / 127.0) : 1.0;
+    }
+    barrier();
+
+    const float scale = s_red[0];
+    const float inv_s = (scale > 0.0) ? (1.0 / scale) : 0.0;
+    if (tid == 0u) A_scale[m] = scale;
+
+    const uint n_words  = FFN >> 2; // 3584
+    const uint out_base = m * n_words;
+    for (uint wid = tid; wid < n_words; wid += 256u) {
+        uint c0 = wid * 4u;
+        int q0 = clamp(int(roundEven(s_rot[c0 + 0u] * inv_s)), -127, 127);
+        int q1 = clamp(int(roundEven(s_rot[c0 + 1u] * inv_s)), -127, 127);
+        int q2 = clamp(int(roundEven(s_rot[c0 + 2u] * inv_s)), -127, 127);
+        int q3 = clamp(int(roundEven(s_rot[c0 + 3u] * inv_s)), -127, 127);
+        A_q[out_base + wid] = (q0 & 0xFF) | ((q1 & 0xFF) << 8) | ((q2 & 0xFF) << 16) | ((q3 & 0xFF) << 24);
+    }
+}

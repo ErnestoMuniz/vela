@@ -1,0 +1,103 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// SOL Diagonal-Threshold Block Routing on GPU:
+//  - Computes Q_coarse[h, qb, 128] from Q_i8 + Q_scale (or directly here)
+//  - Evaluates coarse score s[kb] = dot(Qm[qb], Kc[kb])
+//  - Marks kb active if: kb < exact_prefix_blocks || abs(qb - kb) <= local_radius || s[kb] >= mean + tau * std
+//  - If tau < -100.0 -> sets RouteCount = 0xFFFFFFFF (100% DENSE exact mode!)
+// Dispatch: (NB, H, 1), WG = 128 threads.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufQi   { int   Q_i8[]; };     // [H, L, 32]
+layout(std430, binding = 1) readonly buffer BufQsc  { float Q_sc[]; };     // [H, L] (already * 1/sqrt(128))
+layout(std430, binding = 2) readonly buffer BufKc   { float K_coarse[]; }; // [H, NB, 128]
+layout(std430, binding = 3) writeonly buffer BufRL  { uint  RouteList[]; };
+layout(std430, binding = 4) writeonly buffer BufRC  { uint  RouteCount[]; };
+
+layout(push_constant) uniform PC {
+    uint  H;
+    uint  L;
+    uint  NB;
+    uint  max_routes;
+    uint  exact_prefix_blocks;
+    uint  local_radius;
+    float tau;
+} pc;
+
+shared float s_qm[128];
+shared float s_scores[1024]; // supports up to 65,536 tokens (1024 blocks of 64!)
+shared float s_red[4];
+
+float reduce_sum_128(float v) {
+    float s = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = s;
+    barrier();
+    float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    barrier();
+    return tot;
+}
+
+void main() {
+    const uint qb = gl_WorkGroupID.x;
+    const uint h  = gl_WorkGroupID.y;
+    const uint d  = gl_LocalInvocationID.x; // 0..127
+    if (qb >= pc.NB || h >= pc.H) return;
+
+    // Dense bypass
+    if (pc.tau < -100.0 || pc.NB > 1024u) {
+        if (d == 0u) RouteCount[h * pc.NB + qb] = 0xFFFFFFFFu;
+        return;
+    }
+
+    // 1) Compute Qm[h, qb, d] (mean of scaled Q tokens in block qb)
+    const uint t_start = qb * 64u;
+    const uint t_end   = min(pc.L, t_start + 64u);
+    const uint count   = (t_end > t_start) ? (t_end - t_start) : 1u;
+    const uint d4      = d >> 2;
+    const uint shift   = (d & 3u) * 8u;
+    float sum_q = 0.0;
+    for (uint t = t_start; t < t_end; ++t) {
+        int word = Q_i8[(h * pc.L + t) * 32u + d4];
+        int byte_s = bitfieldExtract(word, int(shift), 8);
+        sum_q += float(byte_s) * Q_sc[h * pc.L + t];
+    }
+    s_qm[d] = sum_q / float(count);
+    barrier();
+
+    // 2) Compute coarse scores for all kb in [0..NB-1]
+    const uint kc_head = h * pc.NB * 128u;
+    for (uint kb = 0u; kb < pc.NB; ++kb) {
+        float prod = s_qm[d] * K_coarse[kc_head + kb * 128u + d];
+        float s    = reduce_sum_128(prod);
+        if (d == 0u) s_scores[kb] = s;
+    }
+    barrier();
+
+    // 3) Mean & std of coarse scores, then compact active block list
+    if (d == 0u) {
+        float sum = 0.0, sum2 = 0.0;
+        for (uint kb = 0u; kb < pc.NB; ++kb) {
+            float v = s_scores[kb];
+            sum  += v;
+            sum2 += v * v;
+        }
+        float mean = sum / float(pc.NB);
+        float var  = max(sum2 / float(pc.NB) - mean * mean, 0.0);
+        float thr  = mean + pc.tau * sqrt(var + 1e-6);
+
+        uint rl_base = (h * pc.NB + qb) * pc.max_routes;
+        uint n_out   = 0u;
+        for (uint kb = 0u; kb < pc.NB; ++kb) {
+            bool keep = (kb < pc.exact_prefix_blocks) ||
+                        (abs(int(qb) - int(kb)) <= int(pc.local_radius)) ||
+                        (s_scores[kb] >= thr);
+            if (keep && n_out < pc.max_routes) {
+                RouteList[rl_base + n_out] = kb;
+                n_out++;
+            }
+        }
+        RouteCount[h * pc.NB + qb] = n_out;
+    }
+}

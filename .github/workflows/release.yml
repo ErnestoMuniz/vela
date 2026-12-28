@@ -1,0 +1,181 @@
+name: Build & Release Vela
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sdcpp_ref:
+        description: "Optional stable-diffusion.cpp git ref/tag/commit (empty = upstream HEAD)"
+        required: false
+        default: ""
+      create_release:
+        description: "Publish a GitHub Release if triggered manually"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x64:
+    name: Linux x64 (Vulkan + Vela)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Vela
+        uses: actions/checkout@v4
+
+      - name: Install Vulkan & build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ninja-build libvulkan-dev glslang-tools glslc spirv-headers
+
+      - name: Clone stable-diffusion.cpp & apply Vela patch
+        env:
+          SDCPP_REF: ${{ inputs.sdcpp_ref }}
+        run: |
+          git clone --recursive https://github.com/leejet/stable-diffusion.cpp.git sdcpp
+          if [ -n "$SDCPP_REF" ]; then
+            git -C sdcpp checkout "$SDCPP_REF"
+            git -C sdcpp submodule update --init --recursive
+          fi
+          git -C sdcpp apply "$PWD/sdcpp-vela.patch"
+
+      - name: Configure & build sd-cli, sd-server (with embedded Vela)
+        run: |
+          cmake -S sdcpp -B sdcpp/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSD_VULKAN=ON \
+            -DSD_SERVER_BUILD_FRONTEND=OFF \
+            -DGGML_NATIVE=OFF \
+            -DSD_VELA_DIR="$PWD"
+          cmake --build sdcpp/build --target sd-cli sd-server -j"$(nproc)"
+
+      - name: Build standalone Vela packer tools
+        run: |
+          cmake -S . -B build-tools -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DVELA_NATIVE_OPT=OFF
+          cmake --build build-tools --target vela-pack vela-pack-gguf -j"$(nproc)"
+
+      - name: Package Linux release archive
+        run: |
+          mkdir -p dist/vela-linux-x64
+          cp sdcpp/build/bin/sd-cli sdcpp/build/bin/sd-server dist/vela-linux-x64/
+          cp build-tools/vela-pack build-tools/vela-pack-gguf dist/vela-linux-x64/
+          strip dist/vela-linux-x64/sd-cli dist/vela-linux-x64/sd-server \
+                dist/vela-linux-x64/vela-pack dist/vela-linux-x64/vela-pack-gguf
+          cp README.md LICENSE dist/vela-linux-x64/
+          cp sdcpp/LICENSE dist/vela-linux-x64/LICENSE-stable-diffusion.cpp.txt
+          tar -C dist -czf vela-linux-x64.tar.gz vela-linux-x64
+          ls -lh vela-linux-x64.tar.gz
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vela-linux-x64
+          path: vela-linux-x64.tar.gz
+
+  build-windows-x64:
+    name: Windows x64 (Vulkan + Vela)
+    runs-on: windows-2022
+    steps:
+      - name: Checkout Vela
+        uses: actions/checkout@v4
+
+      - name: Install LunarG Vulkan SDK
+        shell: pwsh
+        run: |
+          $vkVer = (Invoke-RestMethod "https://vulkan.lunarg.com/sdk/latest/windows.txt").Trim()
+          Write-Host "Installing Vulkan SDK $vkVer..."
+          curl.exe -fsSL -o "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" "https://sdk.lunarg.com/sdk/download/$vkVer/windows/vulkansdk-windows-X64-$vkVer.exe"
+          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\$vkVer"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\$vkVer\Bin"
+
+      - name: Clone stable-diffusion.cpp & apply Vela patch
+        shell: pwsh
+        env:
+          SDCPP_REF: ${{ inputs.sdcpp_ref }}
+        run: |
+          git clone --recursive https://github.com/leejet/stable-diffusion.cpp.git sdcpp
+          if ($env:SDCPP_REF) {
+            git -C sdcpp checkout $env:SDCPP_REF
+            git -C sdcpp submodule update --init --recursive
+          }
+          git -C sdcpp apply "$PWD\sdcpp-vela.patch"
+
+      - name: Configure & build sd-cli, sd-server, and Vela tools
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio C++ tools not found" }
+          & "$vsPath\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+
+          cmake -S sdcpp -B sdcpp\build -G Ninja `
+            -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe `
+            -DCMAKE_CXX_FLAGS="/bigobj" `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DSD_VULKAN=ON `
+            -DSD_SERVER_BUILD_FRONTEND=OFF `
+            -DGGML_NATIVE=OFF `
+            -DSD_VELA_DIR="$PWD"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cmake --build sdcpp\build --target sd-cli sd-server --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cmake -S . -B build-tools -G Ninja `
+            -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe `
+            -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cmake --build build-tools --target vela-pack vela-pack-gguf --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Windows release archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\vela-windows-x64 | Out-Null
+          Copy-Item sdcpp\build\bin\sd-cli.exe, sdcpp\build\bin\sd-server.exe dist\vela-windows-x64\
+          Copy-Item build-tools\vela-pack.exe, build-tools\vela-pack-gguf.exe dist\vela-windows-x64\
+          # Bundle LLVM OpenMP runtime DLL if /openmp:llvm was enabled
+          $ompDll = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio" -Recurse -Filter "libomp140.x86_64.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($ompDll) {
+            Copy-Item $ompDll.FullName dist\vela-windows-x64\
+          }
+          Copy-Item README.md, LICENSE dist\vela-windows-x64\
+          Copy-Item sdcpp\LICENSE dist\vela-windows-x64\LICENSE-stable-diffusion.cpp.txt
+          Compress-Archive -Path dist\vela-windows-x64 -DestinationPath vela-windows-x64.zip -Force
+          Get-Item vela-windows-x64.zip
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vela-windows-x64
+          path: vela-windows-x64.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux-x64, build-windows-x64]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v0.0.0-{0}', github.run_number) }}
+          generate_release_notes: true
+          files: |
+            artifacts/vela-linux-x64.tar.gz
+            artifacts/vela-windows-x64.zip

@@ -1,0 +1,142 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+// H3-Navi-VAE v4: Dual-Issue Packed FP16 (v_pk_fma_f16) Sol Windowed FlashAttention!
+//   - BQ=64 queries/WG, BK=32 keys/tile, 4 lanes/query (16 dims/lane = 8 f16vec2s)
+//   - Q*K^T and per-tile P*V use native RDNA2 2x-rate packed FP16 FMAs, accumulated in FP32 across tiles!
+//   - Pre-scaled LOG2E * 0.125 so softmax uses 1-instruction hardware exp2()!
+
+#define BQ 64
+#define BK 32
+
+layout(local_size_x = 4, local_size_y = 64, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer BufQ      { f16vec2 Q2[]; }; // [32, L, 32 f16vec2]
+layout(std430, binding = 1) readonly  buffer BufK      { uvec4   K4[]; }; // [32, L, 8 uvec4]
+layout(std430, binding = 2) readonly  buffer BufV      { uvec4   V4[]; };
+layout(std430, binding = 3) readonly  buffer BufTiles  { uvec4   Tiles[]; };
+layout(std430, binding = 4) readonly  buffer BufQIdx   { uint    QIdx[]; };
+layout(std430, binding = 5) readonly  buffer BufKIdx   { uint    KIdx[]; };
+layout(std430, binding = 6) writeonly buffer BufOut    { vec4    Out4[]; }; // [L, 512 vec4]
+
+layout(push_constant) uniform PC {
+    uint L;
+    uint num_tiles;
+} pc;
+
+shared uvec4 sK4[BK][8]; // 4 KB
+shared uvec4 sV4[BK][8]; // 4 KB
+
+void main() {
+    const uint tile_id = gl_WorkGroupID.x;
+    const uint h       = gl_WorkGroupID.y;
+    if (tile_id >= pc.num_tiles) return;
+
+    const uint lane    = gl_LocalInvocationID.x; // 0..3
+    const uint q_local = gl_LocalInvocationID.y; // 0..63
+    const uint tid     = q_local * 4u + lane;    // 0..255
+
+    const uvec4 td    = Tiles[tile_id];
+    const uint q_off  = td.x;
+    const uint q_len  = td.y;
+    const uint k_off  = td.z;
+    const uint k_len  = td.w;
+
+    const uint h_base_2  = h * pc.L * 32u;
+    const uint h_base_u4 = h * pc.L * 8u;
+    const uint d0_2      = lane * 8u;
+    const bool vq        = (q_local < q_len);
+    const uint qr        = vq ? QIdx[q_off + q_local] : 0u;
+
+    // scale = (1 / sqrt(64)) * log2(e) = 0.125 * 1.4426950408889634
+    const f16vec2 scale_h = f16vec2(float16_t(0.18033688011112042));
+    f16vec2 qh[8];
+    vec2 o0 = vec2(0.0), o1 = vec2(0.0), o2 = vec2(0.0), o3 = vec2(0.0);
+    vec2 o4 = vec2(0.0), o5 = vec2(0.0), o6 = vec2(0.0), o7 = vec2(0.0);
+    if (vq) {
+        uint qsrc = h_base_2 + qr * 32u + d0_2;
+        for (int i = 0; i < 8; ++i) qh[i] = Q2[qsrc + uint(i)] * scale_h;
+    } else {
+        for (int i = 0; i < 8; ++i) qh[i] = f16vec2(float16_t(0.0));
+    }
+
+    float m_max = -1e30;
+    float l_sum = 0.0;
+
+    const uint kv_row = tid >> 3;  // 0..31
+    const uint kv_u4  = tid & 7u;  // 0..7
+    const uint u4_a   = lane * 2u;
+    const uint u4_b   = u4_a + 1u;
+
+    for (uint kb = 0u; kb < k_len; kb += BK) {
+        const uint k_cnt = min(uint(BK), k_len - kb);
+        if (kv_row < k_cnt) {
+            uint k_tok = KIdx[k_off + kb + kv_row];
+            uint idx   = h_base_u4 + k_tok * 8u + kv_u4;
+            sK4[kv_row][kv_u4] = K4[idx];
+            sV4[kv_row][kv_u4] = V4[idx];
+        }
+        barrier();
+
+        if (vq) {
+            float sc[BK];
+            float m_tile = -1e30;
+            for (uint j = 0u; j < k_cnt; ++j) {
+                uvec4 ka   = sK4[j][u4_a];
+                uvec4 kb_v = sK4[j][u4_b];
+                f16vec2 a = qh[0] * f16vec2(unpackHalf2x16(ka.x));
+                a = fma(qh[1], f16vec2(unpackHalf2x16(ka.y)), a);
+                a = fma(qh[2], f16vec2(unpackHalf2x16(ka.z)), a);
+                a = fma(qh[3], f16vec2(unpackHalf2x16(ka.w)), a);
+                f16vec2 b = qh[4] * f16vec2(unpackHalf2x16(kb_v.x));
+                b = fma(qh[5], f16vec2(unpackHalf2x16(kb_v.y)), b);
+                b = fma(qh[6], f16vec2(unpackHalf2x16(kb_v.z)), b);
+                b = fma(qh[7], f16vec2(unpackHalf2x16(kb_v.w)), b);
+                f16vec2 ab = a + b;
+                float d = float(ab.x) + float(ab.y);
+                float s = subgroupClusteredAdd(d, 4u);
+                sc[j]   = s;
+                m_tile  = max(m_tile, s);
+            }
+            float m_new = max(m_max, m_tile);
+            float alpha = exp2(m_max - m_new);
+            l_sum *= alpha;
+            o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
+            o4 *= alpha; o5 *= alpha; o6 *= alpha; o7 *= alpha;
+
+            f16vec2 t0 = f16vec2(0.0), t1 = f16vec2(0.0), t2 = f16vec2(0.0), t3 = f16vec2(0.0);
+            f16vec2 t4 = f16vec2(0.0), t5 = f16vec2(0.0), t6 = f16vec2(0.0), t7 = f16vec2(0.0);
+            for (uint j = 0u; j < k_cnt; ++j) {
+                float p = exp2(sc[j] - m_new);
+                l_sum += p;
+                f16vec2 ph = f16vec2(float16_t(p));
+                uvec4 va = sV4[j][u4_a];
+                uvec4 vb = sV4[j][u4_b];
+                t0 = fma(ph, f16vec2(unpackHalf2x16(va.x)), t0);
+                t1 = fma(ph, f16vec2(unpackHalf2x16(va.y)), t1);
+                t2 = fma(ph, f16vec2(unpackHalf2x16(va.z)), t2);
+                t3 = fma(ph, f16vec2(unpackHalf2x16(va.w)), t3);
+                t4 = fma(ph, f16vec2(unpackHalf2x16(vb.x)), t4);
+                t5 = fma(ph, f16vec2(unpackHalf2x16(vb.y)), t5);
+                t6 = fma(ph, f16vec2(unpackHalf2x16(vb.z)), t6);
+                t7 = fma(ph, f16vec2(unpackHalf2x16(vb.w)), t7);
+            }
+            o0 += vec2(t0); o1 += vec2(t1); o2 += vec2(t2); o3 += vec2(t3);
+            o4 += vec2(t4); o5 += vec2(t5); o6 += vec2(t6); o7 += vec2(t7);
+            m_max = m_new;
+        }
+        barrier();
+    }
+
+    if (vq) {
+        float inv = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
+        uint dst4 = (qr * 2048u + h * 64u + lane * 16u) >> 2;
+        Out4[dst4 + 0u] = vec4(o0, o1) * inv;
+        Out4[dst4 + 1u] = vec4(o2, o3) * inv;
+        Out4[dst4 + 2u] = vec4(o4, o5) * inv;
+        Out4[dst4 + 3u] = vec4(o6, o7) * inv;
+    }
+}

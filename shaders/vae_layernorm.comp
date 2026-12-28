@@ -1,0 +1,54 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// H3-Navi-VAE: Exact FP32 LayerNorm (D=2048, eps=1e-5) with affine weight + bias
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer BufX   { float X[]; };
+layout(std430, binding = 1) readonly  buffer BufW   { float W[]; };
+layout(std430, binding = 2) readonly  buffer BufB   { float B[]; };
+layout(std430, binding = 3) writeonly buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform PC { uint L; float eps; } pc;
+
+shared float s_sum[8];
+shared float s_sq[8];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    if (row >= pc.L) return;
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint base = row * 2048u;
+
+    float v[8];
+    float sum = 0.0, sq = 0.0;
+    for (uint j = 0u; j < 8u; ++j) {
+        float x = X[base + tid + j * 256u];
+        v[j] = x;
+        sum += x;
+        sq  += x * x;
+    }
+    sum = subgroupAdd(sum);
+    sq  = subgroupAdd(sq);
+    if (lane == 0u) { s_sum[wave] = sum; s_sq[wave] = sq; }
+    barrier();
+    if (wave == 0u) {
+        float ts = subgroupAdd(lane < 8u ? s_sum[lane] : 0.0);
+        float tq = subgroupAdd(lane < 8u ? s_sq[lane]  : 0.0);
+        if (lane == 0u) {
+            float mean = ts / 2048.0;
+            float var  = max(0.0, tq / 2048.0 - mean * mean);
+            s_sum[0]   = mean;
+            s_sq[0]    = inversesqrt(var + pc.eps);
+        }
+    }
+    barrier();
+    float mean = s_sum[0];
+    float inv  = s_sq[0];
+    for (uint j = 0u; j < 8u; ++j) {
+        uint col = tid + j * 256u;
+        Out[base + col] = (v[j] - mean) * inv * W[col] + B[col];
+    }
+}

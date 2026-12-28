@@ -1,0 +1,12 @@
+build/
+build-*/
+stable-diffusion.cpp/
+*.o
+*.a
+*.spv
+*.vela
+*.velavae
+*.safetensors
+*.gguf
+*.mp4
+*.png
