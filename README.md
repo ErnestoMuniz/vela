@@ -40,6 +40,8 @@ Designed to make 14B–20B joint video+audio generation genuinely usable on cons
 - **Standalone `.vela` Checkpoints**: Pass a `.vela` file directly to `sd-cli --diffusion-model` with **0 MiB** `ggml` DiT weight allocation — no duplicate `.safetensors` or `.gguf` file required.
 - **Graceful Fallback**: Verifies Vulkan 1.3 + `VK_KHR_shader_integer_dot_product` + `subgroupSize == 32` at runtime and falls back cleanly to standard `stable-diffusion.cpp` on unsupported GPUs.
 
+For a deeper technical dive into the quantization format, shaders, SOL+Sage2 routing, memory streaming, and solved edge cases, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) (and [`AGENTS.md`](AGENTS.md) for AI contributor guidelines).
+
 ## Requirements
 
 - **GPU**: Vulkan 1.3 capable GPU with:
@@ -47,7 +49,7 @@ Designed to make 14B–20B joint video+audio generation genuinely usable on cons
   - `shaderFloat16`, `shaderInt8`, `storageBuffer8BitAccess`, `storageBuffer16BitAccess`
   - `subgroupSizeControl` supporting `subgroupSize == 32`
   - Supported on AMD RDNA2 / RDNA3 / RDNA4 (Linux RADV or Windows), NVIDIA Turing / Ampere / Ada / Blackwell, and Intel Arc (with subgroup 32 support).
-- **Build tools** (only if building from source): CMake ≥ 3.20, C++20 compiler (GCC, Clang, or MSVC), Python 3, and `glslangValidator` or `glslc` (from the LunarG Vulkan SDK or distro `glslang` / `shaderc` packages).
+- **Build tools** (only if building from source): CMake ≥ 3.20, C++20 compiler (GCC, Clang, or MSVC), Python 3, and `glslangValidator` / `glslang` **≥ 15** (or Vulkan SDK ≥ 1.3.296, required for `GL_EXT_integer_dot_product`; note Ubuntu 24.04's apt `glslang-tools` 14.0 is too old — use the LunarG Vulkan SDK or a recent [Khronos glslang release](https://github.com/KhronosGroup/glslang/releases)).
 
 ## Quick Start
 
@@ -156,7 +158,7 @@ Vela works out of the box with zero environment variables. Advanced overrides:
 | :--- | :--- | :--- |
 | `VELA` | Enabled for `.vela` | Set to `0` to disable Vela DiT & Sol-VAE and fall back to stock `stable-diffusion.cpp` |
 | `VELA_VAE` | Enabled (`1`) | Set to `0` to disable Vela's Sol-H3-VAE accelerator only |
-| `VELA_VRAM_BUDGET_MIB` | Auto (`VK_EXT_memory_budget`) | Override VRAM budget in MiB (`5200/5600` on 8 GiB cards; auto-scales on 12–24 GiB+ cards) |
+| `VELA_VRAM_MIB` | Auto (`VK_EXT_memory_budget`) | Override VRAM budget in MiB (`5200` baseline on 8 GiB cards; auto-scales on 12–24 GiB+ cards) |
 | `VELA_RAM_CACHE_MIB` | Auto (`MemAvailable - 2.4 GiB`) | Override system RAM cache budget for streamed blocks |
 | `VELA_SOL_TAU` | Auto (`-1000` / `0.20` on 50-blk; `0.20` / `0.85` on 47-blk) | Override SOL attention sparsity threshold across all steps (`-1000` forces 100% dense) |
 | `VELA_SOL_REUSE` | Auto (`1` on 50-blk, `2` on 47-blk) | SOL routing mask reuse cadence across blocks |
@@ -166,10 +168,11 @@ Vela works out of the box with zero environment variables. Advanced overrides:
 
 ```text
 vela/
+├── AGENTS.md                  # AI coding agent guide & key invariants
 ├── CMakeLists.txt             # Cross-platform CMake build (Linux / Windows / macOS)
 ├── Makefile                   # Fast Linux Makefile build
 ├── vela_api.h                 # Public C API hooked by stable-diffusion.cpp
-├── vela_format.hpp            # Binary .vela container format (magic "VELA", v3)
+├── vela_format.hpp            # Binary .vela container format (magic "VELA", v2)
 ├── platform.hpp               # Cross-platform mmap + RAM query (POSIX / Win32)
 ├── vk_ctx.hpp                 # Vulkan 1.3 context, capability check, VRAM budget
 ├── vela.cpp                   # DiT engine (W4-Row / W8A8 / SOL+Sage2 / async DMA)
@@ -185,6 +188,7 @@ vela/
 │   ├── build-sdcpp.sh         # 1-command Linux/macOS build with stable-diffusion.cpp
 │   └── build-sdcpp.ps1        # 1-command Windows PowerShell build
 └── docs/
+    ├── ARCHITECTURE.md            # Deep engineering notes, discoveries & tuning reference
     └── HUGGINGFACE_MODEL_CARD.md  # Model card template for publishing .vela weights on HF
 ```
 
