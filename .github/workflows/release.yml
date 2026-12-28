@@ -31,7 +31,11 @@ jobs:
       - name: Install Vulkan & build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential ninja-build libvulkan-dev glslang-tools glslc spirv-headers
+          sudo apt-get install -y build-essential ninja-build libvulkan-dev glslc spirv-headers
+          # Ubuntu 24.04 ships glslang 14.0 which lacks GL_EXT_integer_dot_product; install Khronos glslang 16.7.0
+          curl -fsSL https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-linux-x86_64-release.tar.gz \
+            | sudo tar -xz -C /usr/local
+          glslangValidator --version || glslang --version
 
       - name: Clone stable-diffusion.cpp & apply Vela patch
         env:
@@ -116,7 +120,7 @@ jobs:
 
           cmake -S sdcpp -B sdcpp\build -G Ninja `
             -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe `
-            -DCMAKE_CXX_FLAGS="/bigobj" `
+            -DCMAKE_CXX_FLAGS="/EHsc /bigobj" `
             -DCMAKE_BUILD_TYPE=Release `
             -DSD_VULKAN=ON `
             -DSD_SERVER_BUILD_FRONTEND=OFF `

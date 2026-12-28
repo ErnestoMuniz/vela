@@ -138,7 +138,9 @@ static void cpu_linear_f32(const float* __restrict X, const float* __restrict W,
                 const float* __restrict w = W + n * K;
                 float b = bias ? bias[n] : 0.0f;
                 float s0 = b, s1 = b, s2 = b, s3 = b;
+#if !defined(_MSC_VER)
                 #pragma omp simd reduction(+ : s0, s1, s2, s3)
+#endif
                 for (int64_t k = 0; k < K; ++k) {
                     float wk = w[k];
                     s0 += x0[k] * wk;
@@ -155,7 +157,9 @@ static void cpu_linear_f32(const float* __restrict X, const float* __restrict W,
                 for (int64_t n = 0; n < N; ++n) {
                     const float* __restrict wrow = W + n * K;
                     float sum = bias ? bias[n] : 0.0f;
+#if !defined(_MSC_VER)
                     #pragma omp simd reduction(+ : sum)
+#endif
                     for (int64_t k = 0; k < K; ++k) sum += xrow[k] * wrow[k];
                     yrow[n] = sum;
                 }
@@ -1445,17 +1449,19 @@ struct Engine {
             size_t base = out_rows.size();
             out_rows.resize(base + size_t(n_tok) * size_t(C * 4));
             float* dst = out_rows.data() + base;
-            #pragma omp parallel for collapse(2) schedule(static)
-            for (int64_t t = 0; t < T; ++t)
-                for (int64_t hy = 0; hy < hl; ++hy)
-                    for (int64_t wx = 0; wx < wl; ++wx) {
-                        int64_t tok = (t * hl + hy) * wl + wx;
-                        float* row = dst + tok * (C * 4);
-                        for (int64_t c = 0; c < C; ++c)
-                            for (int64_t dy = 0; dy < 2; ++dy)
-                                for (int64_t dx = 0; dx < 2; ++dx)
-                                    row[(c * 2 + dy) * 2 + dx] = tv.data[((c * T + t) * H + (hy * 2 + dy)) * W + (wx * 2 + dx)];
-                    }
+            #pragma omp parallel for schedule(static)
+            for (int64_t th = 0; th < T * hl; ++th) {
+                const int64_t t  = th / hl;
+                const int64_t hy = th % hl;
+                for (int64_t wx = 0; wx < wl; ++wx) {
+                    int64_t tok = (t * hl + hy) * wl + wx;
+                    float* row = dst + tok * (C * 4);
+                    for (int64_t c = 0; c < C; ++c)
+                        for (int64_t dy = 0; dy < 2; ++dy)
+                            for (int64_t dx = 0; dx < 2; ++dx)
+                                row[(c * 2 + dy) * 2 + dx] = tv.data[((c * T + t) * H + (hy * 2 + dy)) * W + (wx * 2 + dx)];
+                }
+            }
             return n_tok;
         };
 
@@ -1638,7 +1644,9 @@ struct Engine {
                 for (uint32_t r = 0; r < n_t; ++r) {
                     const float* __restrict xrow = silu_t_emb.data() + r * time_embed_dim;
                     float s = bval;
+#if !defined(_MSC_VER)
                     #pragma omp simd reduction(+ : s)
+#endif
                     for (uint32_t k = 0; k < time_embed_dim; ++k) s += xrow[k] * wrow[k];
                     dst[r * N + n] = s;
                 }
@@ -2025,31 +2033,34 @@ struct Engine {
                 auto add_bilinear_vid = [&](float* dst_base, const std::vector<float>& src_delta,
                                             uint32_t T_s, uint32_t H_s, uint32_t W_s,
                                             uint32_t H_d, uint32_t W_d, float sc) {
-                    #pragma omp parallel for collapse(2) schedule(static)
-                    for (uint32_t t = 0; t < T_s; ++t) {
-                        for (uint32_t hy = 0; hy < H_d; ++hy) {
-                            float fy = (float(hy) + 0.5f) * float(H_s) / float(H_d) - 0.5f;
-                            fy = std::clamp(fy, 0.0f, float(H_s - 1u));
-                            uint32_t y0 = uint32_t(std::floor(fy));
-                            uint32_t y1 = std::min(y0 + 1u, H_s - 1u);
-                            float wy1 = fy - float(y0), wy0 = 1.0f - wy1;
-                            for (uint32_t wx = 0; wx < W_d; ++wx) {
-                                float fx = (float(wx) + 0.5f) * float(W_s) / float(W_d) - 0.5f;
-                                fx = std::clamp(fx, 0.0f, float(W_s - 1u));
-                                uint32_t x0 = uint32_t(std::floor(fx));
-                                uint32_t x1 = std::min(x0 + 1u, W_s - 1u);
-                                float wx1 = fx - float(x0), wx0 = 1.0f - wx1;
-                                const float w00 = wy0 * wx0 * sc, w01 = wy0 * wx1 * sc;
-                                const float w10 = wy1 * wx0 * sc, w11 = wy1 * wx1 * sc;
-                                const float* p00 = src_delta.data() + size_t((t * H_s + y0) * W_s + x0) * HIDDEN_SIZE;
-                                const float* p01 = src_delta.data() + size_t((t * H_s + y0) * W_s + x1) * HIDDEN_SIZE;
-                                const float* p10 = src_delta.data() + size_t((t * H_s + y1) * W_s + x0) * HIDDEN_SIZE;
-                                const float* p11 = src_delta.data() + size_t((t * H_s + y1) * W_s + x1) * HIDDEN_SIZE;
-                                float* out = dst_base + size_t((t * H_d + hy) * W_d + wx) * HIDDEN_SIZE;
-                                #pragma omp simd
-                                for (uint32_t d = 0; d < HIDDEN_SIZE; ++d) {
-                                    out[d] += w00 * p00[d] + w01 * p01[d] + w10 * p10[d] + w11 * p11[d];
-                                }
+                    const uint32_t total_th = T_s * H_d;
+                    #pragma omp parallel for schedule(static)
+                    for (uint32_t th = 0; th < total_th; ++th) {
+                        const uint32_t t  = th / H_d;
+                        const uint32_t hy = th % H_d;
+                        float fy = (float(hy) + 0.5f) * float(H_s) / float(H_d) - 0.5f;
+                        fy = std::clamp(fy, 0.0f, float(H_s - 1u));
+                        uint32_t y0 = uint32_t(std::floor(fy));
+                        uint32_t y1 = std::min(y0 + 1u, H_s - 1u);
+                        float wy1 = fy - float(y0), wy0 = 1.0f - wy1;
+                        for (uint32_t wx = 0; wx < W_d; ++wx) {
+                            float fx = (float(wx) + 0.5f) * float(W_s) / float(W_d) - 0.5f;
+                            fx = std::clamp(fx, 0.0f, float(W_s - 1u));
+                            uint32_t x0 = uint32_t(std::floor(fx));
+                            uint32_t x1 = std::min(x0 + 1u, W_s - 1u);
+                            float wx1 = fx - float(x0), wx0 = 1.0f - wx1;
+                            const float w00 = wy0 * wx0 * sc, w01 = wy0 * wx1 * sc;
+                            const float w10 = wy1 * wx0 * sc, w11 = wy1 * wx1 * sc;
+                            const float* p00 = src_delta.data() + size_t((t * H_s + y0) * W_s + x0) * HIDDEN_SIZE;
+                            const float* p01 = src_delta.data() + size_t((t * H_s + y0) * W_s + x1) * HIDDEN_SIZE;
+                            const float* p10 = src_delta.data() + size_t((t * H_s + y1) * W_s + x0) * HIDDEN_SIZE;
+                            const float* p11 = src_delta.data() + size_t((t * H_s + y1) * W_s + x1) * HIDDEN_SIZE;
+                            float* out = dst_base + size_t((t * H_d + hy) * W_d + wx) * HIDDEN_SIZE;
+#if !defined(_MSC_VER)
+                            #pragma omp simd
+#endif
+                            for (uint32_t d = 0; d < HIDDEN_SIZE; ++d) {
+                                out[d] += w00 * p00[d] + w01 * p01[d] + w10 * p10[d] + w11 * p11[d];
                             }
                         }
                     }
