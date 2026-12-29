@@ -1,0 +1,55 @@
+/// Write raw frames and a WAV next to the output, then let ffmpeg encode and mux them.
+namespace vela
+
+priv fn little(mut out: Vec<u8>, value: u64, bytes: u64) {
+    let v = value
+    for _i in 0..bytes {
+        out.push((v & 255).to_u8())
+        v = v >> 8
+    }
+}
+
+priv fn wav(a: Audio) -> Vec<u8> {
+    let data = a.left.len() * 4
+    let out: Vec<u8> = Vec.with_capacity(44 + data)
+    for b in std.bytes.of_str("RIFF") { out.push(b) }
+    little(mut out, 36 + data, 4)
+    for b in std.bytes.of_str("WAVEfmt ") { out.push(b) }
+    little(mut out, 16, 4)
+    little(mut out, 1, 2)
+    little(mut out, 2, 2)
+    little(mut out, a.rate, 4)
+    little(mut out, a.rate * 4, 4)
+    little(mut out, 4, 2)
+    little(mut out, 16, 2)
+    for b in std.bytes.of_str("data") { out.push(b) }
+    little(mut out, data, 4)
+    for i in 0..a.left.len() {
+        for v in [a.left[i], a.right[i]] {
+            let scaled = std.f32.clamp(v, -1.0, 1.0) * 32767.0 + 32768.5
+            let shifted = scaled.to_u64()
+            little(mut out, (shifted + 32768) & 65535, 2)
+        }
+    }
+    out
+}
+
+pub fn write_video(path: str, video: Video, audio: Audio, fps: u64) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let raw = "$path.rgb"
+    let sound = "$path.wav"
+    try { std.sys.Fs.write(raw.clone(), video.rgb.clone())? } catch { _ => die("cannot write $raw") }
+    try { std.sys.Fs.write(sound.clone(), wav(audio))? } catch { _ => die("cannot write $sound") }
+    let cmd = std.sys.command("ffmpeg")
+    let args: [str; 24] = [
+        "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "${video.width}x${video.height}",
+        "-r", "$fps", "-i", raw.clone(), "-i", sound.clone(), "-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p", "-c:a", "aac", path.clone(),
+    ]
+    for a in args { cmd.args.push(a.clone()) }
+    try {
+        let result = std.sys.Process.run(cmd)?
+    } catch { _ => die("ffmpeg failed") }
+    try {
+        std.sys.Fs.remove(raw)?
+        std.sys.Fs.remove(sound)?
+    } catch { _ => () }
+}

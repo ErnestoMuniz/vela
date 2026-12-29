@@ -1,0 +1,31 @@
+#version 450
+// GGUF Q3_K blocks (110 bytes, 256 weights) to f16 pairs.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Src { uint src[]; };
+layout(std430, binding = 1) writeonly buffer Dst { uint dst[]; };
+layout(push_constant) uniform PC { uint n_weights; };
+
+uint byte_at(uint o) { return (src[o >> 2] >> ((o & 3u) * 8u)) & 0xFFu; }
+
+float weight(uint i) {
+    uint base = (i >> 8) * 110u;
+    uint r = i & 255u;
+    uint n = r >> 7, c = r & 127u;
+    uint j = c >> 5, h = (c >> 4) & 1u, l = c & 15u;
+    uint s = n * 8u + 2u * j + h;
+    uint g = s >> 2, b = s & 3u;
+    uint scales = base + 96u;
+    uint sc = ((byte_at(scales + (g & 1u) * 4u + b) >> (4u * (g >> 1))) & 15u)
+            | (((byte_at(scales + 8u + b) >> (2u * g)) & 3u) << 4);
+    float q = float((byte_at(base + 32u + n * 32u + h * 16u + l) >> (2u * j)) & 3u);
+    if (((byte_at(base + h * 16u + l) >> (n * 4u + j)) & 1u) == 0u) q -= 4.0;
+    uint at = base + 108u;
+    float d = unpackHalf2x16(byte_at(at) | (byte_at(at + 1u) << 8)).x;
+    return d * (float(sc) - 32.0) * q;
+}
+
+void main() {
+    uint p = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 64u);
+    if (p * 2u >= n_weights) return;
+    dst[p] = packHalf2x16(vec2(weight(p * 2u), weight(p * 2u + 1u)));
+}

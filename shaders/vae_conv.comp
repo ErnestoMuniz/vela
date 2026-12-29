@@ -1,0 +1,74 @@
+#version 450
+// 2-D convolution over a [H, W, C] f32 feature map with f16 weights and reflect padding; C and the
+// output channel count are multiples of 4. It is nn_gemm with the left operand gathered on the fly:
+// a workgroup takes 64 pixels by 64 output channels and stages 8 vec4 of the window at a time.
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 1) readonly buffer W { uint w[]; };    // [OC][ks*ks*C] f16 pairs
+layout(std430, binding = 2) readonly buffer B { float bias[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };  // [OH, OW, OC]
+layout(push_constant) uniform PC { uint IH; uint IW; uint C4; uint OC; uint ks; uint stride; uint pad; uint OH; uint OW; };
+
+shared f16vec2 sx[16][64];
+shared f16vec2 sw[16][64];
+
+const float DOWN = 0.125, UP = 8.0;
+
+uint mirror(int i, int n) {
+    if (i < 0) i = -i;
+    if (i >= n) i = 2 * n - 2 - i;
+    return uint(i);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    uint p0_ = gl_WorkGroupID.x * 64u, o0 = gl_WorkGroupID.y * 64u;
+    uint kq = ks * ks * C4, pixels = OH * OW;
+    uint mi = (lid >> 3) * 8u, ni = (lid & 7u) * 8u;
+    float acc[64];
+    for (int i = 0; i < 64; i++) acc[i] = 0.0;
+    for (uint k0 = 0u; k0 < kq; k0 += 8u) {
+        for (uint part = 0u; part < 4u; part++) {
+            uint at_ = part * 64u + lid;
+            uint row = at_ >> 2, pair = (at_ & 3u) * 4u;   // two vec4 of one row
+            uint p = p0_ + row, o = o0 + row;
+            for (uint half_ = 0u; half_ < 2u; half_++) {
+                uint k = k0 + pair / 2u + half_;
+                vec4 v = vec4(0.0);
+                uvec2 bits = uvec2(0u);
+                if (k < kq) {
+                    if (p < pixels) {
+                        uint kyx = k / C4;
+                        uint sy = mirror(int(p / OW * stride + kyx / ks) - int(pad), int(IH));
+                        uint sc = mirror(int(p % OW * stride + kyx % ks) - int(pad), int(IW));
+                        v = x[(sy * IW + sc) * C4 + k % C4] * DOWN;
+                    }
+                    if (o < OC) bits = uvec2(w[(o * kq + k) * 2u], w[(o * kq + k) * 2u + 1u]);
+                }
+                uint q = pair + half_ * 2u;
+                sx[q][row] = f16vec2(v.xy);
+                sx[q + 1u][row] = f16vec2(v.zw);
+                sw[q][row] = f16vec2(unpackHalf2x16(bits.x));
+                sw[q + 1u][row] = f16vec2(unpackHalf2x16(bits.y));
+            }
+        }
+        barrier();
+        f16vec2 s[64];
+        for (int i = 0; i < 64; i++) s[i] = f16vec2(0.0);
+        for (uint p = 0u; p < 16u; p++) {
+            f16vec2 a[8], b[8];
+            for (uint i = 0u; i < 8u; i++) a[i] = sx[p][mi + i];
+            for (uint j = 0u; j < 8u; j++) b[j] = sw[p][ni + j];
+            for (int i = 0; i < 8; i++) for (int j = 0; j < 8; j++) s[i * 8 + j] = fma(a[i], b[j], s[i * 8 + j]);
+        }
+        for (int i = 0; i < 64; i++) acc[i] += float(s[i].x) + float(s[i].y);
+        barrier();
+    }
+    for (uint i = 0u; i < 8u; i++) {
+        for (uint j = 0u; j < 8u; j++) {
+            uint p = p0_ + mi + i, o = o0 + ni + j;
+            if (p < pixels && o < OC) y[p * OC + o] = acc[i * 8u + j] * UP + bias[o];
+        }
+    }
+}

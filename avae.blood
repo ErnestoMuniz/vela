@@ -1,0 +1,151 @@
+/// The audio VAE decoder (a BigVGAN-style vocoder). Both stereo channels run as one batch over
+/// `[batch][channel][sample]` f32 signals, with the weights of one layer in VRAM at a time.
+namespace vela
+
+priv const BATCH: u64 = 2
+priv const BIAS_ALIGN: u64 = 256
+
+/// Pipelines, the weight slot with its staging copy, and the signals of one decode.
+priv struct Voc {
+    conv: Pipe, act: Pipe,
+    stage: Buf, slot: Buf,
+    x: Buf, up: Buf, sum: Buf, h: Buf, mid: Buf, total: Buf,
+}
+
+priv fn Voc.tensor(v: Voc, st: SafeTensors, name: str, at: u64) -> u64 needs { C, std.sys.Stdio } {
+    let bytes = st.bytes(name.clone())
+    if at + bytes > v.stage.size { die("audio VAE tensor larger than expected: $name") }
+    C.blit(v.stage.mapped + at, st.addr(name), bytes)
+    bytes
+}
+
+priv fn Voc.commit(v: Voc, mut g: Gpu, bytes: u64) needs { C, Vk, std.sys.Stdio } {
+    g.transfer(v.stage.all(), v.slot.all(), bytes)
+    g.barrier()
+    g.finish()
+}
+
+/// Convolve `from` (`ins` channels of `lin` samples) into `into`. `rate` above zero transposes.
+priv fn Voc.convolve(v: Voc, mut g: Gpu, st: SafeTensors, prefix: str, from: Buf, into: Buf, ins: u64, outs: u64, k: u64, dilation: u64, lin: u64, rate: u64, biased: bool, add: bool) needs { C, Vk, std.sys.Stdio } {
+    let wbytes = v.tensor(st, "$prefix.weight", 0)
+    if wbytes != ins * outs * k * 4 { die("unexpected shape of $prefix.weight") }
+    let at = (wbytes + BIAS_ALIGN - 1) / BIAS_ALIGN * BIAS_ALIGN
+    let bbytes: u64 = if biased { v.tensor(st, "$prefix.bias", at) } else { 4 }
+    v.commit(mut g, at + bbytes)
+    let lout = if rate > 0 { lin * rate } else { lin }
+    let flags: u32 = (if add { 1u32 } else { 0u32 }) | (if biased { 2u32 } else { 0u32 })
+    let pc: [u32; 8] = [ins.to_u32(), outs.to_u32(), k.to_u32(), dilation.to_u32(), lin.to_u32(), lout.to_u32(), rate.to_u32(), flags]
+    g.run(v.conv, [from.all(), v.slot.at(0, wbytes), v.slot.at(at, bbytes), into.all()], pc, (lout + 63) / 64, (outs + 3) / 4, BATCH)
+    g.barrier()
+}
+
+priv fn Voc.each(v: Voc, mut g: Gpu, mode: u32, from: Buf, params: Sl, into: Buf, c: u64, l: u64, scale: f32) needs { C, Vk, std.sys.Stdio } {
+    g.run(v.act, [from.all(), params, into.all()], [mode, c.to_u32(), l.to_u32(), scale.to_bits()], (l + 63) / 64, c, BATCH)
+    g.barrier()
+}
+
+/// Anti-aliased activation of `c` channels.
+priv fn Voc.activate(v: Voc, mut g: Gpu, st: SafeTensors, prefix: str, from: Buf, into: Buf, c: u64, l: u64) needs { C, Vk, std.sys.Stdio } {
+    let at = v.tensor(st, "$prefix.upsample.filter", 0)
+    at += v.tensor(st, "$prefix.downsample.lowpass.filter", at)
+    at += v.tensor(st, "$prefix.act.alpha", at)
+    at += v.tensor(st, "$prefix.act.beta", at)
+    if at != (24 + 2 * c) * 4 { die("unexpected shape of $prefix") }
+    v.commit(mut g, at)
+    v.each(mut g, 0u32, from, v.slot.at(0, at), into, c, l, 1.0)
+}
+
+/// Three dilated residual convolutions over `v.up`, left in `v.sum`.
+priv fn Voc.resblock(v: Voc, mut g: Gpu, st: SafeTensors, index: u64, c: u64, kernel: u64, l: u64) needs { C, Vk, std.sys.Stdio } {
+    let prefix = "decoder.resblocks.$index"
+    v.each(mut g, 2u32, v.up, v.slot.all(), v.sum, c, l, 1.0)
+    let dilations: [u64; 3] = [1, 3, 5]
+    for i in 0..3 {
+        v.activate(mut g, st, "$prefix.activations.${2 * i}", v.sum, v.h, c, l)
+        v.convolve(mut g, st, "$prefix.convs1.$i", v.h, v.mid, c, c, kernel, dilations[i], l, 0, true, false)
+        v.activate(mut g, st, "$prefix.activations.${2 * i + 1}", v.mid, v.h, c, l)
+        v.convolve(mut g, st, "$prefix.convs2.$i", v.h, v.sum, c, c, kernel, 1, l, 0, true, true)
+    }
+}
+
+/// Decode `BATCH` latents of 32 channels and `len` frames into as many signals of `800 * len` samples.
+priv fn vocode(mut g: Gpu, st: SafeTensors, latents: [f32], len: u64) -> Vec<f32> needs { C, Vk, std.sys.Stdio, std.mem.Arena } {
+    let conv = g.pipeline("au_conv", 4, 32)
+    let act = g.pipeline("au_act", 3, 16)
+    // The widest signal is 6400 floats per latent frame (8 channels of 800 samples).
+    let signal = BATCH * 6400 * len * 4
+    // The largest layer is `conv_pre`: 2048 -> 1024 channels, 7 taps.
+    let layer: u64 = 1024 * 2048 * 7 * 4 + 1024 * 4 + BIAS_ALIGN
+    let v = Voc {
+        conv: conv, act: act,
+        stage: g.buffer(layer, 1), slot: g.vram(layer),
+        x: g.vram(signal), up: g.vram(signal), sum: g.vram(signal),
+        h: g.vram(signal), mid: g.vram(signal), total: g.vram(signal),
+    }
+
+    C.put_f32(v.stage.mapped, latents, latents.len() * 4)
+    g.transfer(v.stage.all(), v.up.all(), latents.len() * 4)
+    g.barrier()
+    g.finish()
+    v.convolve(mut g, st, "dec_in_proj", v.up, v.mid, 32, 2048, 1, 1, len, 0, true, false)
+    v.convolve(mut g, st, "decoder.conv_pre", v.mid, v.x, 2048, 1024, 7, 1, len, 0, true, false)
+
+    let rates: [u64; 7] = [5, 5, 2, 2, 2, 2, 2]
+    let kernels: [u64; 7] = [9, 9, 4, 4, 4, 4, 4]
+    let res_kernels: [u64; 3] = [3, 7, 11]
+    let channels: u64 = 1024
+    let l = len
+    for i in 0..7 {
+        channels = channels / 2
+        v.convolve(mut g, st, "decoder.ups.$i.0", v.x, v.up, channels * 2, channels, kernels[i], 1, l, rates[i], true, false)
+        l *= rates[i]
+        for j in 0..3 {
+            v.resblock(mut g, st, i * 3 + j, channels, res_kernels[j], l)
+            let mode: u32 = if j == 0 { 2 } else { 1 }
+            v.each(mut g, mode, v.sum, v.slot.all(), v.total, channels, l, 1.0 / 3.0)
+        }
+        v.each(mut g, 2u32, v.total, v.slot.all(), v.x, channels, l, 1.0)
+    }
+    v.activate(mut g, st, "decoder.activation_post", v.x, v.h, channels, l)
+    v.convolve(mut g, st, "decoder.conv_post", v.h, v.mid, channels, 1, 7, 1, l, 0, false, false)
+    let out = g.download(v.stage, v.mid.all(), BATCH * l)
+    for b in [v.stage, v.slot, v.x, v.up, v.sum, v.h, v.mid, v.total] { g.release(b) }
+    out
+}
+
+priv fn list_of(meta: str, key: str) -> Vec<f64> needs { std.sys.Stdio } {
+    let text = ""
+    try {
+        let tail = std.text.split_once(meta, "\"$key\":")?
+        let body = std.text.split_once(tail.after, "]")?
+        text = "${std.text.trim(body.before)}]"
+    } catch { _ => die("audio VAE metadata lacks $key") }
+    let values: Vec<f64> = []
+    try { values = std.json.decode<Vec<f64>>(text)? } catch { _ => die("malformed $key in the audio VAE metadata") }
+    values
+}
+
+pub struct Audio { rate: u64, left: Vec<f32>, right: Vec<f32> }
+
+/// Decode the packed audio latents (`(c * 2 + channel) * len + t`), undoing the sampler's scale.
+pub fn decode_audio(mut g: Gpu, path: str, latents: [f32], len: u64, scale: f32, samples: u64) -> Audio needs { C, Vk, std.sys.Stdio, std.mem.Arena } {
+    let st = SafeTensors.open(path)
+    let mean = list_of(st.meta, "latents_mean")
+    let dev = list_of(st.meta, "latents_std")
+    let data: Vec<f32> = Vec.filled(BATCH * 32 * len, 0.0)
+    for channel in 0..BATCH {
+        for c in 0..32 {
+            for t in 0..len { data[(channel * 32 + c) * len + t] = latents[(c * 2 + channel) * len + t] / scale * dev[c].to_f32() + mean[c].to_f32() }
+        }
+    }
+    let out = vocode(mut g, st, data[..], len)
+    let total = out.len() / BATCH
+    let kept = if samples < total { samples } else { total }
+    let left: Vec<f32> = Vec.with_capacity(kept)
+    let right: Vec<f32> = Vec.with_capacity(kept)
+    for i in 0..kept {
+        left.push(std.f32.clamp(out[i], -1.0, 1.0))
+        right.push(std.f32.clamp(out[total + i], -1.0, 1.0))
+    }
+    Audio { rate: 32000, left: left, right: right }
+}

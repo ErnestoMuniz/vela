@@ -1,0 +1,47 @@
+#version 450
+// Elementwise steps of the audio VAE over `[batch][channel][sample]` f32 signals.
+//   mode 0: the anti-aliased activation: replicate-pad by 5, upsample 2x with a 12-tap filter,
+//           apply the periodic "snake", low-pass back down to the input length
+//   mode 1: y += scale * x
+//   mode 2: y = scale * x
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+// up[12], down[12], alpha[c], beta[c]
+layout(std430, binding = 1) readonly buffer P { float p[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+layout(push_constant) uniform PC { uint mode; uint c; uint l; float scale; };
+
+void main() {
+    int t = int(gl_GlobalInvocationID.x);
+    uint ch = gl_GlobalInvocationID.y;
+    if (t >= int(l)) return;
+    uint row = (gl_GlobalInvocationID.z * c + ch) * l;
+    uint at = row + uint(t);
+    if (mode == 1u) { y[at] += scale * x[at]; return; }
+    if (mode == 2u) { y[at] = scale * x[at]; return; }
+
+    float a = exp(p[24u + ch]);
+    float inv_b = 1.0 / (exp(p[24u + c + ch]) + 1e-9);
+
+    // The padded, doubled input around t: samples t - 1 ..= t + 10 of the padded signal.
+    int n = int(l) + 10;
+    float wide[12];
+    for (int i = 0; i < 12; i++) {
+        int tt = t - 1 + i;
+        wide[i] = tt >= 0 && tt < n ? 2.0 * x[row + uint(clamp(tt - 5, 0, int(l) - 1))] : 0.0;
+    }
+
+    float sum = 0.0;
+    for (int j = 0; j < 12; j++) {
+        int i = clamp(2 * t + j - 5, 0, 2 * int(l) - 1);
+        int m = 15 + i;
+        float v = 0.0;
+        for (int h = m & 1; h < 12; h += 2) {
+            int tt = (m - h) / 2;
+            if (tt >= 0 && tt < n) v += wide[tt - t + 1] * p[h];
+        }
+        float s = sin(v * a);
+        sum += p[12 + j] * (v + s * s * inv_b);
+    }
+    y[at] = sum;
+}

@@ -1,0 +1,31 @@
+#version 450
+// Rotary embedding in place over [M, heads, HD], for the first `turned` heads of each token. With
+// `norm` set each head is first RMS normalized and scaled by the weight.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer C { float cs[]; };   // [M, HD/2]
+layout(std430, binding = 2) readonly buffer S { float sn[]; };
+layout(std430, binding = 3) readonly buffer Wt { float wt[]; };  // [HD]
+layout(push_constant) uniform PC { uint M; uint heads; uint HD; uint turned; uint norm; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= M * turned) return;
+    uint t = i / turned, h = i % turned;
+    uint base = (t * heads + h) * HD, half_ = HD / 2u;
+    float v[128];
+    float q = 0.0;
+    for (uint k = 0u; k < HD; k++) {
+        v[k] = x[base + k];
+        q += v[k] * v[k];
+    }
+    if (norm != 0u) {
+        float inv = inversesqrt(q / float(HD) + 0.000001);
+        for (uint k = 0u; k < HD; k++) v[k] *= inv * wt[k];
+    }
+    for (uint k = 0u; k < half_; k++) {
+        float c = cs[t * half_ + k], s = sn[t * half_ + k];
+        x[base + k] = v[k] * c - v[k + half_] * s;
+        x[base + k + half_] = v[k + half_] * c + v[k] * s;
+    }
+}

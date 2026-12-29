@@ -1,0 +1,62 @@
+#version 450
+// Y[M,N] = X[M,K] * W[N,K]^T with f32 X and Y and f16 W, using packed f16 multiply-adds that are
+// widened to f32 every 32 values of K. K is a multiple of 8. A 64x64 tile is staged through shared
+// memory and each invocation accumulates its own 8x8 block of it.
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 1) readonly buffer W { uvec4 w[]; };   // 8 halves each
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC { uint M; uint N; uint K; };
+
+shared f16vec2 sx[16][64];
+shared f16vec2 sw[16][64];
+
+// X is scaled down on the way into f16 so that large activations stay in range.
+const float DOWN = 0.125, UP = 8.0;
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    uint m0 = gl_WorkGroupID.y * 64u, n0 = gl_WorkGroupID.x * 64u;
+    uint mi = (lid >> 3) * 8u, ni = (lid & 7u) * 8u;
+        float acc[64];
+    for (int i = 0; i < 64; i++) acc[i] = 0.0;
+    for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        for (uint part = 0u; part < 4u; part++) {
+            uint at_ = part * 64u + lid;
+            uint row = at_ >> 2, p0 = (at_ & 3u) * 4u;   // 4 pairs of one row
+            uint k = k0 + p0 * 2u;
+            vec4 a = vec4(0.0), b = vec4(0.0);
+            uvec4 bits = uvec4(0u);
+            if (k < K) {
+                if (m0 + row < M) {
+                    uint at = ((m0 + row) * K + k) >> 2;
+                    a = x[at] * DOWN;
+                    b = x[at + 1u] * DOWN;
+                }
+                if (n0 + row < N) bits = w[((n0 + row) * K + k) >> 3];
+            }
+            sx[p0][row] = f16vec2(a.xy);
+            sx[p0 + 1u][row] = f16vec2(a.zw);
+            sx[p0 + 2u][row] = f16vec2(b.xy);
+            sx[p0 + 3u][row] = f16vec2(b.zw);
+            for (uint c = 0u; c < 4u; c++) sw[p0 + c][row] = f16vec2(unpackHalf2x16(bits[c]));
+        }
+        barrier();
+        f16vec2 s[64];
+        for (int i = 0; i < 64; i++) s[i] = f16vec2(0.0);
+        for (uint p = 0u; p < 16u; p++) {
+            f16vec2 a[8], b[8];
+            for (uint i = 0u; i < 8u; i++) a[i] = sx[p][mi + i];
+            for (uint j = 0u; j < 8u; j++) b[j] = sw[p][ni + j];
+            for (int i = 0; i < 8; i++) for (int j = 0; j < 8; j++) s[i * 8 + j] = fma(a[i], b[j], s[i * 8 + j]);
+        }
+        for (int i = 0; i < 64; i++) acc[i] += float(s[i].x) + float(s[i].y);
+        barrier();
+    }
+    for (uint i = 0u; i < 8u; i++) {
+        for (uint j = 0u; j < 8u; j++) {
+            if (m0 + mi + i < M && n0 + ni + j < N) y[(m0 + mi + i) * N + n0 + ni + j] = acc[i * 8u + j] * UP;
+        }
+    }
+}

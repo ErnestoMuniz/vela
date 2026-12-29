@@ -1,0 +1,42 @@
+#version 450
+// Elementwise work. Offsets count elements of the destination (a) and of the source (b).
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer A { uint a[]; };
+layout(std430, binding = 1) readonly buffer B { uint b[]; };
+layout(push_constant) uniform PC { uint mode; uint n; uint a_off; uint b_off; uint period; };
+
+float fa(uint i) { return uintBitsToFloat(a[a_off + i]); }
+float fb(uint i) { return uintBitsToFloat(b[b_off + i]); }
+void put(uint i, float v) { a[a_off + i] = floatBitsToUint(v); }
+
+// Abramowitz-Stegun 7.1.26.
+float erf_(float x) {
+    float z = abs(x) * 0.7071067811865476, t = 1.0 / (1.0 + 0.3275911 * z);
+    float p = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    float e = 1.0 - p * exp(-z * z);
+    return x < 0.0 ? -e : e;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 64u);
+    if (i >= n) return;
+    if (mode == 0u) {                 // a += b
+        put(i, fa(i) + fb(i));
+    } else if (mode == 1u) {          // a += b, b repeating every `period`
+        put(i, fa(i) + fb(i % period));
+    } else if (mode == 2u) {          // a = silu(a) * b
+        float x = fa(i);
+        put(i, x / (1.0 + exp(-x)) * fb(i));
+    } else if (mode == 3u) {          // a = gelu(a), tanh form
+        float x = fa(i);
+        put(i, 0.5 * x * (1.0 + tanh(0.7978845608028654 * (x + 0.044715 * x * x * x))));
+    } else if (mode == 4u) {          // a = gelu(a), erf form
+        float x = fa(i);
+        put(i, 0.5 * x * (1.0 + erf_(x)));
+    } else if (mode == 5u) {          // bf16 b to f16 a; i and n count pairs
+        uint v = b[b_off + i];
+        a[a_off + i] = packHalf2x16(vec2(uintBitsToFloat(v << 16), uintBitsToFloat(v & 0xFFFF0000u)));
+    } else {                          // f32 b to f16 a; i and n count pairs
+        a[a_off + i] = packHalf2x16(vec2(fb(i * 2u), fb(i * 2u + 1u)));
+    }
+}

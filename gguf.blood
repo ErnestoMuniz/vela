@@ -1,0 +1,90 @@
+/// GGUF v3 tensor directory.
+namespace vela
+
+@derive(Copy)
+pub struct GTensor { addr: u64, ne0: u64, ne1: u64, kind: u64 }
+
+pub struct Gguf { file: Mapped, names: Map<str, u64>, tensors: Vec<GTensor> }
+
+priv struct Reader { at: u64 }
+
+priv fn Reader.u32v(mut r: Reader) -> u64 needs { C } {
+    let v = read_u32(r.at).to_u64()
+    r.at += 4
+    v
+}
+
+priv fn Reader.u64v(mut r: Reader) -> u64 needs { C } {
+    let v = read_u64(r.at)
+    r.at += 8
+    v
+}
+
+priv fn Reader.skip_value(mut r: Reader, kind: u64) needs { C } {
+    if kind == 8 {
+        let n = r.u64v()
+        r.at += n
+    } else if kind == 9 {
+        let inner = r.u32v()
+        let n = r.u64v()
+        for i in 0..n { r.skip_value(inner) }
+    } else if kind == 4 || kind == 5 || kind == 6 {
+        r.at += 4
+    } else if kind == 10 || kind == 11 || kind == 12 {
+        r.at += 8
+    } else if kind == 2 || kind == 3 {
+        r.at += 2
+    } else {
+        r.at += 1
+    }
+}
+
+pub fn Gguf.open(path: str) -> Gguf needs { C, std.sys.Stdio, std.mem.Arena } {
+    let file = map_file(path)
+    if read_u32(file.addr) != 1179993927 { die("$path is not a GGUF file") }
+    let r = Reader { at: file.addr + 8 }
+    let n = r.u64v()
+    let kv = r.u64v()
+    for i in 0..kv {
+        let len = r.u64v()
+        r.at += len
+        let kind = r.u32v()
+        r.skip_value(kind)
+    }
+    let names: Map<str, u64> = []
+    let tensors: Vec<GTensor> = []
+    for i in 0..n {
+        let len = r.u64v()
+        let name = file.text(r.at - file.addr, len)
+        r.at += len
+        let nd = r.u32v()
+        let ne0 = r.u64v()
+        let ne1: u64 = 1
+        for d in 1..nd { ne1 *= r.u64v() }
+        let kind = r.u32v()
+        let off = r.u64v()
+        names.insert(name, tensors.len())
+        tensors.push(GTensor { addr: off, ne0: ne0, ne1: ne1, kind: kind })
+    }
+    let data = file.addr + (r.at - file.addr + 31) / 32 * 32
+    for t in mut tensors { t.addr += data }
+    Gguf { file: file, names: names, tensors: tensors }
+}
+
+pub fn Gguf.tensor(g: Gguf, name: str) -> GTensor needs { std.sys.Stdio } {
+    if g.names.get_cloned(name.clone()) is .Some(i) { return g.tensors[i] }
+    die("GGUF tensor not found: $name")
+    g.tensors[0]
+}
+
+pub fn Gguf.has(g: Gguf, name: str) -> bool { g.names.get_cloned(name) is .Some(_) }
+
+/// A whole tensor widened to f32: F32, F16 or BF16.
+pub fn Gguf.floats(g: Gguf, name: str) -> Vec<f32> needs { C, std.sys.Stdio } {
+    let t = g.tensor(name)
+    let n = t.ne0 * t.ne1
+    if t.kind == 0 { return read_floats(t.addr, n) }
+    if t.kind == 30 { return read_bf16(t.addr, n) }
+    if t.kind != 1 { die("GGUF tensor $name has an unsupported type ${t.kind}") }
+    read_f16(t.addr, n)
+}

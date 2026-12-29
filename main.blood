@@ -1,0 +1,235 @@
+/// Vela: MiniMax-H3 text-to-video-with-audio on Vulkan, in Blood.
+namespace vela
+
+priv struct Options {
+    prompt: str, prompt_file: str, dit: str, te: str, vae: str, audio_vae: str, out: str,
+    width: u64, height: u64, frames: u64, fps: u64, seed: u64, vram_mib: u64,
+    first: str, last: str, clipproj: str, mmproj: str, sigmas: Vec<f32>, steps: u64, flow_shift: f32, shaders: str, tokenizer: str,
+}
+
+priv const USAGE: str = "usage: vela --models DIR -p PROMPT [-o out.mp4] [-W 512] [-H 512] [--frames 22] [--fps 24] [--seed 42]\n            [--prompt-file F] [--dit F] [--te F] [--clipproj F] [--mmproj F] [--vae F] [--audio-vae F] [--vram-mib N]\n            [--first IMAGE] [--last IMAGE] [--sigmas S,..,0] [--steps 3|4|6|8] [--flow-shift F] [--shaders DIR] [--tokenizer F]"
+
+priv fn count(text: str, flag: str) -> u64 needs { std.sys.Stdio } {
+    let v: u64 = 0
+    try { v = std.text.parse_u64(text)? } catch { _ => die("$flag wants a number, got $text") }
+    v
+}
+
+priv fn parse_options(args: [str], here: str) -> Options needs { std.sys.Stdio, std.sys.Process } {
+    let o = Options {
+        prompt: "", prompt_file: "", dit: "", te: "", vae: "", audio_vae: "", out: "out.mp4",
+        width: 512, height: 512, frames: 22, fps: 24, seed: 42, vram_mib: 0,
+        first: "", last: "", clipproj: "", mmproj: "", sigmas: [], steps: 4, flow_shift: 0.0, shaders: "$here/spv", tokenizer: "$here/assets/qwen2_merges.txt",
+    }
+    let models = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i].clone()
+        if flag == "-h" || flag == "--help" {
+            std.sys.Stdio.write_out("$USAGE\n") catch { _ => () }
+            std.sys.Process.exit(0)
+        }
+        if i + 1 >= args.len() { die(USAGE) }
+        let value = args[i + 1].clone()
+        if flag == "-p" || flag == "--prompt" { o.prompt = value }
+        else if flag == "--prompt-file" { o.prompt_file = value }
+        else if flag == "--models" { models = value }
+        else if flag == "--dit" { o.dit = value }
+        else if flag == "--te" { o.te = value }
+        else if flag == "--clipproj" { o.clipproj = value }
+        else if flag == "--mmproj" { o.mmproj = value }
+        else if flag == "--vae" { o.vae = value }
+        else if flag == "--audio-vae" { o.audio_vae = value }
+        else if flag == "-o" { o.out = value }
+        else if flag == "-W" { o.width = count(value, flag.clone()) }
+        else if flag == "-H" { o.height = count(value, flag.clone()) }
+        else if flag == "--frames" { o.frames = count(value, flag.clone()) }
+        else if flag == "--fps" { o.fps = count(value, flag.clone()) }
+        else if flag == "--seed" { o.seed = count(value, flag.clone()) }
+        else if flag == "--vram-mib" { o.vram_mib = count(value, flag.clone()) }
+        else if flag == "--first" || flag == "--init-img" { o.first = value.clone() }
+        else if flag == "--last" || flag == "--end-img" { o.last = value.clone() }
+        else if flag == "--steps" { o.steps = count(value, flag.clone()) }
+        else if flag == "--flow-shift" {
+            try { o.flow_shift = std.json.decode<f64>(value)?.to_f32() } catch { _ => die("bad --flow-shift $value") }
+        }
+        else if flag == "--shaders" { o.shaders = value }
+        else if flag == "--tokenizer" { o.tokenizer = value }
+        else if flag == "--sigmas" {
+            o.sigmas = []
+            for part in std.text.split(value, ",") {
+                try { o.sigmas.push(std.json.decode<f64>(std.text.trim(part))?.to_f32()) } catch { _ => die("bad sigma $part") }
+            }
+        } else { die("unknown flag $flag\n$USAGE") }
+        i += 2
+    }
+    if models != "" {
+        if o.dit == "" { o.dit = "$models/diffusion_models/minimax_h3_fl2va_pruned_turbo_4step_v1.3_w4row.vela" }
+        if o.te == "" { o.te = "$models/text_encoders/qwen3vl_32b_minimax_h3-Q2_K_M.gguf" }
+        if o.vae == "" { o.vae = "$models/vae/minimax_h3_sol_vae_int8_convrot.safetensors" }
+        if o.audio_vae == "" { o.audio_vae = "$models/vae/minimax_h3_audio_vae_fp32.safetensors" }
+    }
+    if o.dit == "" || o.te == "" || o.vae == "" || o.audio_vae == "" || (o.prompt == "" && o.prompt_file == "") { die(USAGE) }
+    if o.width % 32 != 0 || o.height % 32 != 0 { die("width and height must be multiples of 32") }
+    if o.sigmas.len() == 1 { die("--sigmas needs at least two values") }
+    o
+}
+
+/// The official schedules: LightX2V for the turbo checkpoint, HyperFlow H3 Flash otherwise.
+priv fn schedule(two_time: bool, steps: u64) -> Vec<f32> needs { std.sys.Stdio } {
+    if !two_time {
+        if steps != 4 { die("the turbo checkpoint has a 4-step schedule; give --sigmas for another") }
+        return [1.0, 0.947368, 0.857143, 0.666667, 0.0]
+    }
+    if steps == 3 { return [1.0, 0.88, 0.312497854, 0.0] }
+    if steps == 4 { return [1.0, 0.962575853, 0.755781889, 0.312497854, 0.0] }
+    if steps == 6 { return [1.0, 0.982655942, 0.914642572, 0.674755692, 0.385223746, 0.159055337, 0.0] }
+    if steps != 8 { die("HyperFlow has schedules for 3, 4, 6 and 8 steps; give --sigmas for another") }
+    [1.0, 0.993909776, 0.9842875, 0.966063678, 0.923076928, 0.834942341, 0.696852028, 0.468753338, 0.0]
+}
+
+priv fn since(start: u64) -> str { std.text.fmt_f64_fixed((std.perf.now_ns() - start).to_f64() / 1000000000.0, 2) }
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    provide { C, Vk, std.mem.Arena, std.tasks.PoolTasks } {
+        let started = std.perf.now_ns()
+        let exe = std.sys.Process.self_path()?
+        let here = try {
+            std.text.rsplit_once(exe, "/")?.before
+        } catch { _ => "." }
+        let o = parse_options(std.os.args()[..], here)
+        let prompt = o.prompt.clone()
+        if o.prompt_file != "" {
+            try { prompt = std.sys.Fs.read_text(o.prompt_file.clone())? } catch { _ => die("cannot read ${o.prompt_file}") }
+        }
+
+        let g = Gpu.open(o.shaders.clone())
+        std.sys.Stdio.write_out("GPU: ${g.name}, ${g.vram_mib} MiB\n")?
+
+        // Latent geometry: 4x temporal (17 frames per 5 latent frames), 16x spatial, audio at 40 Hz.
+        let t: u64 = 1
+        while t * 4 - (t + 4) / 5 * 3 < o.frames { t += 1 }
+        let frames = t * 4 - (t + 4) / 5 * 3
+        let lw = o.width / 16
+        let lh = o.height / 16
+        let alen = (frames * 80 + o.fps) / (2 * o.fps)
+
+        let t0 = std.perf.now_ns()
+        let tokenizer = Tokenizer.load(o.tokenizer.clone())
+        let gg = Gguf.open(o.te.clone())
+        let pictures: Vec<Vec<f32>> = []
+        let embeds: Vec<ImageEmbed> = []
+        let starts: Vec<u64> = []
+        let ids: Vec<u64> = []
+        let signs: Vec<Vec<f32>> = []
+        for path in [o.first.clone(), o.last.clone()] {
+            if path == "" { continue }
+            let picture = load_image(path, o.width, o.height, "${o.out}.key")
+            let signed: Vec<f32> = Vec.with_capacity(picture.len())
+            for v in picture { signed.push(v * 2.0 - 1.0) }
+            signs.push(signed)
+            pictures.push(picture)
+        }
+        if signs.len() > 0 {
+            // The 32B file carries its vision tower; the 8B one comes with a separate projector.
+            if TeModel.of(gg).llama && o.mmproj == "" { die("keyframes with the Qwen3-VL-8B encoder need --mmproj") }
+            let vision = if o.mmproj == "" { o.te.clone() } else { o.mmproj.clone() }
+            embeds = encode_images(mut g, Gguf.open(vision), signs[..], o.width, o.height)
+        }
+        for k in 0..embeds.len() {
+            for id in tokenizer.encode("<Picture ${k + 1}>: ") { ids.push(id) }
+            ids.push(151652)
+            starts.push(ids.len())
+            for _i in 0..embeds[k].len() { ids.push(151655) }
+            ids.push(151653)
+        }
+        if embeds.len() > 0 { std.sys.Stdio.write_out("vision tower: ${embeds.len()} image(s) in ${since(t0)} s\n")? }
+        let tv = std.perf.now_ns()
+        for id in tokenizer.encode(std.text.trim(prompt)) { ids.push(id) }
+        let context = encode_text(mut g, gg, o.clipproj.clone(), ids[..], embeds[..], starts[..])
+        std.sys.Stdio.write_out("text encoder: ${ids.len()} tokens in ${since(tv)} s\n")?
+
+        // The keyframes as the transformer sees them: VAE latents, normalized, with a trace of noise.
+        let tk = std.perf.now_ns()
+        let keys: Vec<f32> = []
+        let latents: Vec<Vec<f32>> = []
+        if pictures.len() > 0 { latents = encode_frames(mut g, o.vae.clone(), pictures[..], o.width, o.height) }
+        for k in 0..latents.len() {
+            let latent = latents[k].clone()
+            normalize(mut latent, lh * lw)
+            let grain = philox_randn(o.seed, latent.len())
+            for i in 0..latent.len() { keys.push(latent[i] + 0.001 * (grain[i] - latent[i])) }
+        }
+        if pictures.len() > 0 { std.sys.Stdio.write_out("VAE encoder: ${since(tk)} s\n")? }
+
+        let t1 = std.perf.now_ns()
+        let shape = Shape { w: lw, h: lh, t: t, alen: alen, text: ids.len(), first: o.first != "", last: o.last != "" }
+        let dit = Dit.open(mut g, o.dit.clone(), o.vram_mib)
+        dit.prepare(mut g, shape.tokens())
+        let ctx = dit.refine(mut g, context[..], ids.len())
+        dit.set_positions(mut g, shape)
+        std.sys.Stdio.write_out("transformer ready: L=${shape.tokens()}, $frames frames, in ${since(t1)} s\n")?
+
+        let video_len = 24 * t * lh * lw
+        let plane = t * lh * lw
+        let audio_len = 64 * alen
+        let noise = randn(o.seed, (24 + (audio_len + plane - 1) / plane) * plane)
+        let video: Vec<f32> = Vec.with_capacity(video_len)
+        for i in 0..video_len { video.push(noise[i]) }
+        let audio: Vec<f32> = Vec.with_capacity(audio_len)
+        for i in 0..audio_len { audio.push(noise[video_len + i]) }
+
+        let t2 = std.perf.now_ns()
+        let sigmas = if o.sigmas.len() > 0 { o.sigmas.clone() } else { schedule(dit.two_time, o.steps) }
+        let video_shift: f32 = if o.flow_shift > 0.0 { o.flow_shift } else if dit.two_time { 12.0 } else { 6.0 }
+        let audio_scale = video_shift / 3.0
+        // Full-rank 50-block checkpoints route attention afresh in every block; the pruned
+        // HyperFlow ones reuse each route once and route more sparsely.
+        let full = dit.blocks.len() >= 50
+        let large = shape.tokens() > 10000
+        let steps = sigmas.len() - 1
+        for step in 0..steps {
+            let ts = std.perf.now_ns()
+            let sigma = std.f32.clamp(sigmas[step], 0.000001, 1.0)
+            let next = std.f32.clamp(sigmas[step + 1], 0.0, 1.0)
+            let sigma_a = shift_sigma(sigma, video_shift, 3.0)
+            let scaled: Vec<f32> = Vec.with_capacity(audio_len)
+            for x in audio { scaled.push(x * (sigma_a / sigma)) }
+            // The first step fixes composition and anatomy: keep it (nearly) dense.
+            let tau: f32 = if step == 0 { if full { -1000.0 } else { 0.2 } }
+                else if full { if shape.tokens() < 3500 { -100.0 } else { 0.2 } }
+                else if large { 0.85 }
+                else { 0.35 }
+            let t_v = 1.0 - sigma
+            let t_a = 1.0 - sigma_a
+            let two = dit.two_time
+            let v = dit.forward(mut g, shape, ctx[..], keys[..], video[..], scaled[..], Step {
+                t_v: t_v, t_a: t_a,
+                r_v: if two { 1.0 - next } else { t_v },
+                r_a: if two { 1.0 - shift_sigma(next, video_shift, 3.0) } else { t_a },
+                sigma_a: sigma_a, audio_scale: audio_scale, tau: tau,
+                reuse: if full { 1 } else { 2 },
+            })
+            let delta = sigmas[step + 1] - sigmas[step]
+            for i in 0..video_len { video[i] += v.video[i] * delta }
+            for i in 0..audio_len { audio[i] += v.audio[i] * delta }
+            std.sys.Stdio.write_out("  step ${step + 1}/$steps: ${since(ts)} s\n")?
+        }
+        std.sys.Stdio.write_out("sampling: ${since(t2)} s\n")?
+        dit.release(mut g)
+
+        let t3 = std.perf.now_ns()
+        denormalize(mut video, plane)
+        let pixels = decode_video(mut g, o.vae.clone(), video[..], lw, lh, t)
+        std.sys.Stdio.write_out("video VAE: ${since(t3)} s\n")?
+
+        let t4 = std.perf.now_ns()
+        let sound = decode_audio(mut g, o.audio_vae.clone(), audio[..], alen, audio_scale, frames * 32000 / o.fps)
+        std.sys.Stdio.write_out("audio VAE: ${since(t4)} s\n")?
+
+        let t5 = std.perf.now_ns()
+        write_video(o.out.clone(), pixels, sound, o.fps)
+        std.sys.Stdio.write_out("mux: ${since(t5)} s\n")?
+        std.sys.Stdio.write_out("done: ${o.out} in ${since(started)} s (peak DiT+decoder VRAM ${g.peak_allocated / 1048576} MiB)\n")?
+    }
+}

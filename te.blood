@@ -1,0 +1,320 @@
+/// Qwen3-VL text tower, cut where MiniMax-H3 is conditioned and without the final norm: 50 layers
+/// of the 32B, or 24 layers of the 8B followed by the ClipProj projection to the 32B's width. A
+/// layer runs entirely on the GPU; the CPU only feeds it weights.
+namespace vela
+
+const TE_KVH: u64 = 8
+const TE_HD: u64 = 128
+
+/// The two GGUF files name their tensors differently (Hugging Face and llama.cpp style).
+pub struct TeModel { llama: bool, layers: u64, h: u64, qh: u64, ffn: u64 }
+
+pub fn TeModel.of(gg: Gguf) -> TeModel {
+    if gg.has("token_embd.weight") { return TeModel { llama: true, layers: 24, h: 4096, qh: 32, ffn: 12288 } }
+    TeModel { llama: false, layers: 50, h: 5120, qh: 64, ffn: 25600 }
+}
+
+priv const TE_NAMES: [str; 11] = ["input_layernorm", "post_attention_layernorm", "self_attn.q_norm", "self_attn.k_norm", "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"]
+priv const LLAMA_NAMES: [str; 11] = ["attn_norm", "ffn_norm", "attn_q_norm", "attn_k_norm", "attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"]
+
+/// The tensor `TE_NAMES[which]` of one layer.
+priv fn TeModel.weight(m: TeModel, gg: Gguf, layer: u64, which: u64) -> GTensor needs { std.sys.Stdio } {
+    let name = if m.llama { "blk.$layer.${LLAMA_NAMES[which]}.weight" } else { "model.layers.$layer.${TE_NAMES[which]}.weight" }
+    gg.tensor(name)
+}
+
+priv struct TeGpu {
+    nn: Nn,
+    deq2: Pipe,
+    deq3: Pipe,
+    deq4: Pipe,
+    deq5: Pipe,
+    raw: Buf,
+    w: Buf,
+    stages: [Buf; 2],
+    slot: u64,
+    staged: u64,
+}
+
+priv fn packed_bytes(t: GTensor) -> u64 {
+    // Q2_K, Q3_K, Q4_K, Q5_K.
+    let block: u64 = if t.kind == 10 { 84 } else if t.kind == 11 { 110 } else if t.kind == 12 { 144 } else { 176 }
+    t.ne0 * t.ne1 / 256 * block
+}
+
+/// Record `y[m, n] = x[m, t.ne0] * W^T`, with `W` still quantized in the file, and submit what has
+/// been recorded so far. While the GPU runs, the weights of `next` are read into the other staging
+/// buffer, so disk and GPU work overlap.
+priv fn TeGpu.project(mut s: TeGpu, mut g: Gpu, file: Mapped, t: GTensor, next: GTensor, x: Sl, y: Sl, m: u64) needs { C, Vk, std.sys.Stdio } {
+    let weights = t.ne0 * t.ne1
+    let bytes = packed_bytes(t)
+    if s.staged != t.addr { C.blit(s.stages[s.slot].mapped, t.addr, bytes) }
+    g.transfer(s.stages[s.slot].all(), s.raw.all(), bytes)
+    g.barrier()
+    let groups = (weights / 2 + 63) / 64
+    let gx: u64 = if groups > 32768 { 32768 } else { groups }
+    if t.kind < 10 || t.kind > 13 { die("text encoder weights must be Q2_K to Q5_K (found type ${t.kind})") }
+    let pipe = if t.kind == 10 { s.deq2 } else if t.kind == 11 { s.deq3 } else if t.kind == 12 { s.deq4 } else { s.deq5 }
+    g.run(pipe, [s.raw.all(), s.w.all()], [weights.to_u32()], gx, (groups + gx - 1) / gx, 1)
+    g.barrier()
+    s.nn.matmul(mut g, x, s.w.all(), y, m, t.ne1, t.ne0)
+    g.submit(0)
+    s.slot = 1 - s.slot
+    file.populate(next.addr - file.addr, packed_bytes(next))
+    C.blit(s.stages[s.slot].mapped, next.addr, packed_bytes(next))
+    s.staged = next.addr
+    g.wait()
+    file.drop_pages(t.addr - file.addr, bytes)
+}
+
+priv fn read_ahead(gg: Gguf, model: TeModel, layer: u64) needs { C, std.sys.Stdio } {
+    for which in 4..11 {
+        let t = model.weight(gg, layer, which)
+        gg.file.prefetch(t.addr - gg.file.addr, packed_bytes(t))
+    }
+}
+
+/// One row of the embedding table: BF16 in the 32B file, Q3_K to Q5_K blocks in the 8B one.
+priv fn embedding_row(t: GTensor, id: u64, h: u64) -> Vec<f32> needs { C, std.sys.Stdio } {
+    if t.kind == 30 { return read_bf16(t.addr + id * h * 2, h) }
+    if t.kind != 11 { die("unsupported embedding type ${t.kind}") }
+    let blocks = h / 256
+    let out: Vec<f32> = Vec.filled(h, 0.0)
+    let raw: Vec<u8> = Vec.filled(blocks * 110, 0)
+    C.get_u8(mut raw, t.addr + id * blocks * 110, blocks * 110)
+    for blk in 0..blocks {
+        let base = blk * 110
+        let half: u32 = raw[base + 108].to_u32() | (raw[base + 109].to_u32() << 8)
+        let d = f16_to_f32(half)
+        for r in 0..256 {
+            let n = r >> 7
+            let c = r & 127
+            let j = c >> 5
+            let half16 = (c >> 4) & 1
+            let l = c & 15
+            let s = n * 8 + 2 * j + half16
+            let group = s >> 2
+            let lane = s & 3
+            let low = (raw[base + 96 + (group & 1) * 4 + lane].to_u64() >> (4 * (group >> 1))) & 15
+            let high = (raw[base + 104 + lane].to_u64() >> (2 * group)) & 3
+            let scale = low | (high << 4)
+            let q = (raw[base + 32 + n * 32 + half16 * 16 + l].to_u64() >> (2 * j)) & 3
+            let kept = (raw[base + half16 * 16 + l].to_u64() >> (n * 4 + j)) & 1
+            let value = q.to_f32() - (if kept == 1 { 0.0 } else { 4.0 })
+            out[blk * 256 + r] = d * (scale.to_f32() - 32.0) * value
+        }
+    }
+    out
+}
+
+/// ClipProj: maps the 8B's layer-24 states onto the 32B's space. The first token becomes a fixed
+/// "sink" vector.
+priv fn clipproj(mut g: Gpu, nn: Nn, path: str, mut states: Vec<f32>, m: u64) -> Vec<f32> needs { C, Vk, std.sys.Stdio, std.mem.Arena } {
+    let st = SafeTensors.open(path)
+    let din: u64 = 4096
+    let dout: u64 = 5120
+    let w = st.floats("W")
+    if w.len() != din * dout { die("$path: expected a ${din} x ${dout} ClipProj") }
+    let mean_in = st.floats("mean_in")
+    let std_in = st.floats("std_in")
+    for t in 0..m {
+        for i in 0..din { states[t * din + i] = (states[t * din + i] - mean_in[i]) / std_in[i] }
+    }
+    // The file holds [in, out]; the matrix multiply wants [out, in].
+    let turned: Vec<f32> = Vec.filled(din * dout, 0.0)
+    for i in 0..din {
+        for o in 0..dout { turned[o * din + i] = w[i * dout + o] }
+    }
+    let stage = g.buffer(din * dout * 4, 1)
+    let wide = g.vram(din * dout * 4)
+    let half = g.vram(din * dout * 2)
+    let xb = g.vram(m * din * 4)
+    let yb = g.vram(m * dout * 4)
+    let down = g.buffer(m * dout * 4, 2)
+    g.upload(stage, turned[..], wide.all())
+    g.upload(stage, states[..], xb.at(0, m * din * 4))
+    nn.to_f16(mut g, wide.all(), half.all(), din * dout, false)
+    nn.matmul(mut g, xb.all(), half.all(), yb.all(), m, dout, din)
+    let out = g.download(down, yb.at(0, m * dout * 4), m * dout)
+    for b in [stage, wide, half, xb, yb, down] { g.release(b) }
+    let mean_out = st.floats("mean_out")
+    let std_out = st.floats("std_out")
+    let sink = st.floats("sink_out")
+    for t in 0..m {
+        for o in 0..dout { out[t * dout + o] = if t == 0 { sink[o] } else { out[t * dout + o] * std_out[o] + mean_out[o] } }
+    }
+    out
+}
+
+/// Encode token ids to [len, 5120] conditioning. `images[k]` replaces the `images[k].len()`
+/// placeholder ids that start at `starts[k]`.
+pub fn encode_text(mut g: Gpu, gg: Gguf, clipproj_path: str, ids: [u64], images: [ImageEmbed], starts: [u64]) -> Vec<f32> needs { C, Vk, std.sys.Stdio, std.mem.Arena, std.tasks.Tasks } {
+    let m = ids.len()
+    let model = TeModel.of(gg)
+    let width = model.h
+    let qh = model.qh
+    let ffn = model.ffn
+    let layers = model.layers
+    let s = TeGpu {
+        nn: Nn.open(mut g),
+        deq2: g.pipeline("te_dequant_q2", 2, 4),
+        deq3: g.pipeline("te_dequant_q3", 2, 4),
+        deq4: g.pipeline("te_dequant_q4", 2, 4),
+        deq5: g.pipeline("te_dequant_q5", 2, 4),
+        raw: g.vram(width * ffn / 256 * 176),
+        w: g.vram(width * ffn * 2),
+        stages: [g.buffer(width * ffn / 256 * 176, 1), g.buffer(width * ffn / 256 * 176, 1)],
+        slot: 0, staged: 0,
+    }
+
+    // Token embeddings.
+    let embed = gg.tensor(if model.llama { "token_embd.weight" } else { "model.embed_tokens.weight" })
+    let h: Vec<f32> = Vec.filled(m * width, 0.0)
+    for t in 0..m {
+        let row = embedding_row(embed, ids[t], width)
+        for i in 0..width { h[t * width + i] = row[i] }
+    }
+
+    // M-RoPE positions (time, row, column). Text advances all three together; an image holds its
+    // time still, walks rows and columns, and then occupies only its longer side.
+    let pt: Vec<u64> = Vec.filled(m, 0)
+    let ph: Vec<u64> = Vec.filled(m, 0)
+    let pw: Vec<u64> = Vec.filled(m, 0)
+    let next: u64 = 0
+    let t: u64 = 0
+    let k: u64 = 0
+    while t < m {
+        if k < images.len() && t == starts[k] {
+            let rows = images[k].gh / 2
+            let cols = images[k].gw / 2
+            for j in 0..rows * cols {
+                pt[t + j] = next
+                ph[t + j] = next + j / cols
+                pw[t + j] = next + j % cols
+                for i in 0..width { h[(t + j) * width + i] = images[k].tokens[j * width + i] }
+            }
+            next += if rows > cols { rows } else { cols }
+            t += rows * cols
+            k += 1
+        } else {
+            pt[t] = next
+            ph[t] = next
+            pw[t] = next
+            next += 1
+            t += 1
+        }
+    }
+
+    // RoPE tables (theta 5e6). Frequencies 1, 4, 7, .. below 60 read the row, 2, 5, 8, .. the
+    // column, the rest the time.
+    let cos: Vec<f32> = Vec.filled(m * 64, 0.0)
+    let sin: Vec<f32> = Vec.filled(m * 64, 0.0)
+    let theta: f32 = 5000000.0
+    let ln_theta = theta.ln()
+    for t in 0..m {
+        for i in 0..64 {
+            let at = if i < 60 && i % 3 == 1 { ph[t] } else if i < 60 && i % 3 == 2 { pw[t] } else { pt[t] }
+            let a = at.to_f32() * (0.0 - ln_theta * i.to_f32() / 64.0).exp()
+            cos[t * 64 + i] = a.cos()
+            sin[t * 64 + i] = a.sin()
+        }
+    }
+
+    // Everything a layer touches lives in VRAM.
+    let wide = m * qh * TE_HD
+    let narrow = m * TE_KVH * TE_HD
+    let row = m * width
+    let hb = g.vram(row * 4)
+    let nb = g.vram(row * 4)
+    let ob = g.vram(row * 4)
+    let qb = g.vram(wide * 4)
+    let kb = g.vram(narrow * 4)
+    let vb = g.vram(narrow * 4)
+    let ab = g.vram(wide * 4)
+    let gate = g.vram(m * ffn * 4)
+    let upb = g.vram(m * ffn * 4)
+    let cb = g.vram(m * 64 * 4)
+    let sb = g.vram(m * 64 * 4)
+    // Norm weights of the current layer: two of 5120 and two of 128.
+    let ln1w = g.vram(width * 4)
+    let ln2w = g.vram(width * 4)
+    let qnw = g.vram(TE_HD * 4)
+    let knw = g.vram(TE_HD * 4)
+    let extra: u64 = 0
+    for img in 0..images.len() { extra += images[img].len() * width }
+    let deep = g.vram(3 * extra * 4)
+    let stage = g.buffer((if row > 3 * extra { row } else { 3 * extra }) * 4, 1)
+    let down = g.buffer(row * 4, 2)
+    let small = g.buffer((2 * width + 2 * TE_HD) * 4, 1)
+
+    g.upload(stage, h[..], hb.at(0, row * 4))
+    g.upload(stage, cos[..], cb.all())
+    g.upload(stage, sin[..], sb.all())
+    if extra > 0 {
+        let all: Vec<f32> = Vec.with_capacity(3 * extra)
+        for layer in 0..3 {
+            for img in 0..images.len() {
+                for x in images[img].deep[layer] { all.push(x) }
+            }
+        }
+        g.upload(stage, all[..], deep.all())
+    }
+
+    let heads = Heads { q: qh, kv: TE_KVH, hd: TE_HD, q_stride: qh * TE_HD, k_stride: TE_KVH * TE_HD, v_stride: TE_KVH * TE_HD, k_off: 0, v_off: 0, causal: true, scale: 0.08838834764831845 }
+    for layer in 0..layers {
+        let after = if layer + 1 < layers { layer + 1 } else { layer }
+        let sizes: [u64; 4] = [width, width, TE_HD, TE_HD]
+        let at: u64 = 0
+        for which in 0..4 {
+            let n = sizes[which]
+            let t = model.weight(gg, layer, which)
+            let w = if t.kind == 0 { read_floats(t.addr, n) } else { read_bf16(t.addr, n) }
+            C.put_f32(small.mapped + at, w[..], n * 4)
+            at += n * 4
+        }
+        // Have the disk already reading the weights of two layers ahead.
+        if layer == 0 {
+            read_ahead(gg, model, 0)
+            read_ahead(gg, model, 1)
+        }
+        if layer + 2 < layers { read_ahead(gg, model, layer + 2) }
+        g.transfer(small.at(0, width * 4), ln1w.all(), width * 4)
+        g.transfer(small.at(width * 4, width * 4), ln2w.all(), width * 4)
+        g.transfer(small.at(2 * width * 4, TE_HD * 4), qnw.all(), TE_HD * 4)
+        g.transfer(small.at((2 * width + TE_HD) * 4, TE_HD * 4), knw.all(), TE_HD * 4)
+        g.barrier()
+
+        s.nn.rms(mut g, hb.all(), ln1w.all(), nb.all(), m, width)
+        s.project(mut g, gg.file, model.weight(gg, layer, 4), model.weight(gg, layer, 5), nb.all(), qb.all(), m)
+        s.project(mut g, gg.file, model.weight(gg, layer, 5), model.weight(gg, layer, 6), nb.all(), kb.all(), m)
+        s.project(mut g, gg.file, model.weight(gg, layer, 6), model.weight(gg, layer, 7), nb.all(), vb.all(), m)
+        s.nn.turn(mut g, qb.all(), cb.all(), sb.all(), qnw.all(), m, qh, TE_HD, qh, true)
+        s.nn.turn(mut g, kb.all(), cb.all(), sb.all(), knw.all(), m, TE_KVH, TE_HD, TE_KVH, true)
+        s.nn.attention(mut g, qb.all(), kb.all(), vb.all(), ab.all(), m, heads)
+        s.project(mut g, gg.file, model.weight(gg, layer, 7), model.weight(gg, layer, 8), ab.all(), ob.all(), m)
+        s.nn.add(mut g, hb.all(), ob.all(), row, 0, 0)
+
+        s.nn.rms(mut g, hb.all(), ln2w.all(), nb.all(), m, width)
+        s.project(mut g, gg.file, model.weight(gg, layer, 8), model.weight(gg, layer, 9), nb.all(), gate.all(), m)
+        s.project(mut g, gg.file, model.weight(gg, layer, 9), model.weight(gg, layer, 10), nb.all(), upb.all(), m)
+        s.nn.gate(mut g, gate.all(), upb.all(), m * ffn)
+        s.project(mut g, gg.file, model.weight(gg, layer, 10), model.weight(gg, after, 4), gate.all(), ob.all(), m)
+        s.nn.add(mut g, hb.all(), ob.all(), row, 0, 0)
+        if layer < 3 {
+            let from = layer * extra
+            for img in 0..images.len() {
+                let n = images[img].len() * width
+                s.nn.add(mut g, hb.all(), deep.all(), n, starts[img] * width, from)
+                from += n
+            }
+        }
+    }
+    let states = g.download(down, hb.at(0, row * 4), row)
+
+    for b in [s.raw, s.w, s.stages[0], s.stages[1], hb, nb, ob, qb, kb, vb, ab, gate, upb, cb, sb, ln1w, ln2w, qnw, knw, deep, stage, down, small] {
+        g.release(b)
+    }
+    if !model.llama { return states }
+    if clipproj_path == "" { die("the Qwen3-VL-8B encoder needs --clipproj") }
+    clipproj(mut g, s.nn, clipproj_path, mut states, m)
+}

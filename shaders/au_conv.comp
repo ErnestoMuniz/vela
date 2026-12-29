@@ -1,0 +1,54 @@
+#version 450
+// 1D convolution of the audio VAE, over `[batch][channel][sample]` f32 signals. `rate == 0` is a
+// zero-padded dilated convolution with `w[out, in, k]`; otherwise it is a transposed convolution of
+// stride `rate` with `w[in, out, k]`. Each invocation makes four output channels of one sample.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) readonly buffer B { float bias[]; };
+layout(std430, binding = 3) buffer Y { float y[]; };
+layout(push_constant) uniform PC {
+    uint ins; uint outs; uint k; uint dil; uint lin; uint lout; uint rate;
+    uint flags;   // 1: add to y instead of overwriting it, 2: add the bias
+};
+
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    uint o0 = gl_GlobalInvocationID.y * 4u;
+    uint batch = gl_GlobalInvocationID.z;
+    if (t >= lout) return;
+    uint count = min(outs - o0, 4u);
+    uvec4 om = o0 + min(uvec4(0u, 1u, 2u, 3u), uvec4(count - 1u));   // clamped, so loads stay in range
+    uint base = batch * ins * lin;
+    vec4 sum = vec4(0.0);
+    if (rate == 0u) {
+        int pad = int(k * dil - dil) / 2;
+        for (uint i = 0u; i < ins; i++) {
+            uvec4 row = (om * ins + i) * k;
+            for (uint j = 0u; j < k; j++) {
+                int s = int(t + j * dil) - pad;
+                if (s < 0 || s >= int(lin)) continue;
+                float v = x[base + i * lin + uint(s)];
+                sum += v * vec4(w[row.x + j], w[row.y + j], w[row.z + j], w[row.w + j]);
+            }
+        }
+    } else {
+        uint u = t + (k - rate) / 2u;
+        for (uint i = 0u; i < ins; i++) {
+            uvec4 row = (i * outs + om) * k;
+            for (uint j = u % rate; j < k && j <= u; j += rate) {
+                uint s = (u - j) / rate;
+                if (s >= lin) continue;
+                float v = x[base + i * lin + s];
+                sum += v * vec4(w[row.x + j], w[row.y + j], w[row.z + j], w[row.w + j]);
+            }
+        }
+    }
+    for (uint m = 0u; m < count; m++) {
+        uint at = (batch * outs + o0 + m) * lout + t;
+        float v = sum[m];
+        if ((flags & 2u) != 0u) v += bias[o0 + m];
+        if ((flags & 1u) != 0u) v += y[at];
+        y[at] = v;
+    }
+}

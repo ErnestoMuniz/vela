@@ -1,0 +1,111 @@
+/// Seeded noise (MT19937 + Box-Muller, matching `--rng cpu`) and the flow-matching schedule.
+namespace vela
+
+priv struct Mt { state: Vec<u32>, left: u64, next: u64 }
+
+priv fn mt_seed(seed: u64) -> Mt {
+    let state: Vec<u32> = Vec.filled(624, 0)
+    state[0] = (seed & 4294967295).to_u32()
+    for j in 1..624 {
+        let prev = state[j - 1]
+        state[j] = std.u32.wrapping_add(std.u32.wrapping_mul(1812433253, prev ^ (prev >> 30)), j.to_u32())
+    }
+    Mt { state: state, left: 1, next: 0 }
+}
+
+priv fn twist(a: u32, b: u32) -> u32 {
+    let mixed = (a & 2147483648) | (b & 2147483647)
+    (mixed >> 1) ^ (if b & 1 != 0 { 2567483615u32 } else { 0u32 })
+}
+
+priv fn Mt.refill(mut m: Mt) {
+    m.left = 624
+    m.next = 0
+    let p: u64 = 0
+    for _j in 0..227 {
+        m.state[p] = m.state[p + 397] ^ twist(m.state[p], m.state[p + 1])
+        p += 1
+    }
+    for _j in 0..396 {
+        m.state[p] = m.state[p - 227] ^ twist(m.state[p], m.state[p + 1])
+        p += 1
+    }
+    m.state[p] = m.state[p - 227] ^ twist(m.state[p], m.state[0])
+}
+
+priv fn Mt.draw(mut m: Mt) -> u32 {
+    m.left -= 1
+    if m.left == 0 { m.refill() }
+    let y = m.state[m.next]
+    m.next += 1
+    y ^= y >> 11
+    y ^= (y << 7) & 2636928640
+    y ^= (y << 15) & 4022730752
+    y ^= y >> 18
+    y
+}
+
+priv fn normals(mut d: Vec<f32>, at: u64) {
+    for j in 0..8 {
+        let u1 = 1.0 - d[at + j]
+        let u2 = d[at + j + 8]
+        let radius = (-2.0 * u1.ln()).sqrt()
+        let angle = 6.2831855 * u2
+        d[at + j] = radius * angle.cos()
+        d[at + j + 8] = radius * angle.sin()
+    }
+}
+
+/// `n >= 16` standard normal values for `seed`.
+pub fn randn(seed: u64, n: u64) -> Vec<f32> {
+    let m = mt_seed(seed)
+    let d: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n { d[i] = (m.draw() & 16777215).to_f32() * 0.000000059604644775390625 }
+    let i: u64 = 0
+    while i + 16 <= n {
+        normals(mut d, i)
+        i += 16
+    }
+    if n % 16 != 0 {
+        for k in n - 16..n { d[k] = (m.draw() & 16777215).to_f32() * 0.000000059604644775390625 }
+        normals(mut d, n - 16)
+    }
+    d
+}
+
+/// The Philox 4x32-10 normals of torch's CUDA generator, which is what sd.cpp noises the keyframe
+/// latents with.
+pub fn philox_randn(seed: u64, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    let low: u64 = 4294967295
+    let inv: f32 = 0.00000000023283064
+    let inv_2pi: f32 = 0.00000000023283064 * 6.2831855
+    for i in 0..n {
+        let c0: u64 = 0
+        let c1: u64 = 0
+        let c2 = i
+        let c3: u64 = 0
+        let k0 = seed & low
+        let k1 = seed >> 32
+        for _round in 0..10 {
+            let v1 = std.u64.wrapping_mul(c0, 3528531795)
+            let v2 = std.u64.wrapping_mul(c2, 3449720151)
+            c0 = (v2 >> 32) ^ c1 ^ k0
+            c1 = v2 & low
+            c2 = (v1 >> 32) ^ c3 ^ k1
+            c3 = v1 & low
+            k0 = (k0 + 2654435769) & low
+            k1 = (k1 + 3144134277) & low
+        }
+        let u = c0.to_f32() * inv + inv / 2.0
+        let v = c1.to_f32() * inv_2pi + inv_2pi / 2.0
+        out[i] = (-2.0 * u.ln()).sqrt() * v.sin()
+    }
+    out
+}
+
+/// Move a sigma from one flow shift's schedule to another's.
+pub fn shift_sigma(s: f32, from: f32, to: f32) -> f32 {
+    let base = s / (from + s * (1.0 - from))
+    to * base / (1.0 + (to - 1.0) * base)
+}

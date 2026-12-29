@@ -1,0 +1,550 @@
+/// The MiniMax-H3 diffusion transformer: residency, per-step CPU prelude and epilogue.
+namespace vela
+
+priv const MODS_ROW: u64 = 96768
+
+pub struct Dit {
+    f: VelaFile,
+    pipes: DitPipes,
+    refiners: Vec<Block>,
+    blocks: Vec<Block>,
+    max_block: u64,
+    slots: [Buf; 2],
+    stage: [Buf; 2],
+    lanes: [Lane; 2],
+    arena: Arena,
+    has_arena: bool,
+    io_up: Buf,
+    io_down: Buf,
+    video_w: Vec<f32>, video_b: Vec<f32>,
+    audio_w: Vec<f32>, audio_b: Vec<f32>,
+    table: Vec<f32>, time_dim: u64, grid: u64,
+    adaln_w: Vec<f32>, adaln_b: Vec<f32>,
+    two_time: bool, clock: Mlp, endpoint: Mlp, gate: f32,
+    budget: u64,
+    pinned: u64,
+}
+
+/// Latent geometry. Video is `[C,T,H,W]`, audio `[32,2,len]`, both flat; `first`/`last` say
+/// which keyframes condition the clip.
+@derive(Copy)
+pub struct Shape { w: u64, h: u64, t: u64, alen: u64, text: u64, first: bool, last: bool }
+
+pub fn Shape.keys(s: Shape) -> u64 { (if s.first { 1u64 } else { 0u64 }) + (if s.last { 1u64 } else { 0u64 }) }
+pub fn Shape.key_tokens(s: Shape) -> u64 { s.keys() * (s.h / 2) * (s.w / 2) }
+
+pub fn Shape.video_tokens(s: Shape) -> u64 { s.t * (s.h / 2) * (s.w / 2) }
+pub fn Shape.audio_tokens(s: Shape) -> u64 { s.alen * 2 }
+pub fn Shape.tokens(s: Shape) -> u64 { s.text + s.key_tokens() + s.audio_tokens() + s.video_tokens() }
+
+pub fn Dit.open(mut g: Gpu, path: str, vram_override: u64) -> Dit needs { C, Vk, std.sys.Stdio, std.mem.Arena } {
+    let f = VelaFile.open(path)
+    let pipes = DitPipes.load(mut g)
+    let curves = f.has("adaln_t_table")
+    let two_time = !curves && f.has("endpoint_time_embedder.proj_in.weight")
+    let refiners: Vec<Block> = []
+    let blocks: Vec<Block> = []
+    let max_block: u64 = 0
+    for i in 0..2 { refiners.push(load_block(f, "token_refiner.blocks.$i", false)) }
+    for i in 0..f.blocks { blocks.push(load_block(f, "blocks.$i", true)) }
+    for b in blocks { if b.total > max_block { max_block = b.total } }
+    for b in refiners { if b.total > max_block { max_block = b.total } }
+
+    let table: Vec<f32> = []
+    let grid: u64 = 0
+    let time_dim: u64 = 0
+    if curves {
+        let e = f.entry("adaln_t_table")
+        time_dim = e.ne0
+        grid = e.ne1
+        table = f.floats("adaln_t_table")
+    } else {
+        time_dim = f.entry("time_embedder.proj_out.weight").ne1
+    }
+    let clock = if curves { no_mlp() } else { load_mlp(f, "time_embedder") }
+    let endpoint = if two_time { load_mlp(f, "endpoint_time_embedder") } else { no_mlp() }
+    let gate: f32 = if two_time { f.floats("hyperflow_gate")[0] } else { 0.0 }
+    let adaln_w: Vec<f32> = Vec.with_capacity(f.blocks * MODS_ROW * time_dim)
+    let adaln_b: Vec<f32> = Vec.with_capacity(f.blocks * MODS_ROW)
+    for i in 0..f.blocks {
+        for x in f.floats("blocks.$i.adaln_proj.linear.weight") { adaln_w.push(x) }
+        for x in f.floats("blocks.$i.adaln_proj.linear.bias") { adaln_b.push(x) }
+    }
+    let budget: u64 = if vram_override > 0 { vram_override } else if g.vram_mib <= 9200 { 5600 } else { g.vram_mib - 2560 }
+    let none = Buf { buf: 0, mem: 0, size: 0, mapped: 0 }
+    let lane0 = g.lane()
+    let lane1 = g.lane()
+    let slot0 = g.vram(max_block)
+    let slot1 = g.vram(max_block)
+    let stage0 = g.buffer(max_block, 1)
+    let stage1 = g.buffer(max_block, 1)
+    Dit {
+        video_w: f.floats("video_patch_proj.weight"), video_b: f.floats("video_patch_proj.bias"),
+        audio_w: f.floats("audio_patch_proj.weight"), audio_b: f.floats("audio_patch_proj.bias"),
+        table: table, time_dim: time_dim, grid: grid, two_time: two_time, clock: clock, endpoint: endpoint, gate: gate,
+        adaln_w: adaln_w, adaln_b: adaln_b,
+        f: f, pipes: pipes, refiners: refiners, blocks: blocks, max_block: max_block,
+        slots: [slot0, slot1], stage: [stage0, stage1], lanes: [lane0, lane1],
+        arena: Arena { l: 0, x: none, big: none, aux1: none, aux2: none, aq: none, asc: none, qi8: none, qsc: none, ki8: none, ksc: none, vi8: none, vsc: none, kmean: none, kc: none, part: none, rl: none, rc: none, mods: none, tmod: none, cos: none, sin: none, bytes: 0 },
+        has_arena: false, io_up: none, io_down: none, budget: budget * 1048576, pinned: 0,
+    }
+}
+
+/// Allocate the arena for `l` tokens, then pin as many blocks in VRAM as the budget allows.
+pub fn Dit.prepare(mut d: Dit, mut g: Gpu, l: u64) needs { C, Vk, std.sys.Stdio } {
+    d.arena = Arena.create(mut g, l, 50 * 3 * MODS_ROW * 4 + 65536)
+    d.has_arena = true
+    d.io_up = g.buffer(max4u(l * HIDDEN * 4, 50 * 3 * MODS_ROW * 4), 1)
+    d.io_down = g.buffer(l * HIDDEN * 4, 2)
+    let reserve = d.arena.bytes + 2 * d.max_block + 64 * 1048576
+    let room: u64 = if d.arena.bytes <= 3000 * 1048576 && d.budget > reserve { d.budget - reserve } else { 0 }
+    let count: u64 = 0
+    for i in 0..d.blocks.len() {
+        let b = d.blocks[i]
+        if d.pinned + b.total <= room {
+            let buf = g.vram(b.total)
+            b.gather(d.f.file, d.stage[0].mapped)
+            g.transfer(d.stage[0].all(), buf.all(), b.total)
+            g.finish()
+            b.resident = true
+            b.vram = buf
+            d.blocks[i] = b
+            d.pinned += b.total
+            count += 1
+        }
+    }
+    try {
+        std.sys.Stdio.write_out("  residency: $count/${d.blocks.len()} blocks in VRAM (${d.pinned / 1048576} MiB), arena ${d.arena.bytes / 1048576} MiB\n")?
+    } catch { _ => () }
+}
+
+priv fn max4u(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+/// Free every DiT buffer so the decoders get the whole card.
+pub fn Dit.release(mut d: Dit, mut g: Gpu) needs { Vk } {
+    for b in d.blocks { if b.resident { g.release(b.vram) } }
+    d.blocks = []
+    for i in 0..2 {
+        g.release(d.slots[i])
+        g.release(d.stage[i])
+    }
+    if d.has_arena {
+        d.arena.destroy(mut g)
+        g.release(d.io_up)
+        g.release(d.io_down)
+        d.has_arena = false
+    }
+}
+
+priv fn Dit.send_x(d: Dit, mut g: Gpu, h: [f32]) needs { C, Vk, std.sys.Stdio } {
+    g.upload(d.io_up, h, d.arena.x.at(0, h.len() * 4))
+}
+
+priv fn Dit.fetch_x(d: Dit, mut g: Gpu, n: u64) -> Vec<f32> needs { C, Vk, std.sys.Stdio } {
+    g.download(d.io_down, d.arena.x.at(0, n * 4), n)
+}
+
+/// Project the text features to the model width and run the two token-refiner blocks over them.
+pub fn Dit.refine(mut d: Dit, mut g: Gpu, context: [f32], tokens: u64) -> Vec<f32> needs { C, Vk, std.sys.Stdio, std.tasks.Tasks } {
+    let w = d.f.floats("condition_proj.weight")
+    let bias = d.f.floats("condition_proj.bias")
+    let h = linear(context, w[..], bias[..], tokens, context.len() / tokens, HIDDEN)
+    d.send_x(mut g, h[..])
+    let pass = Pass { l: tokens, mods_off: 0, mods_len: 256, use_rope: false, exact_blocks: 0, recompute: true, tau: -1000.0 }
+    for b in d.refiners {
+        b.gather(d.f.file, d.stage[0].mapped)
+        g.transfer(d.stage[0].all(), d.slots[0].all(), b.total)
+        g.barrier()
+        record_prepare(mut g, d.pipes, d.arena, b, d.slots[0], pass)
+        record_attention(mut g, d.pipes, d.arena, pass, 0, HEADS)
+        record_output(mut g, d.pipes, d.arena, b, d.slots[0], pass)
+        record_ffn(mut g, d.pipes, d.arena, b, d.slots[0], pass)
+        g.finish()
+    }
+    let x = d.fetch_x(mut g, tokens * HIDDEN)
+    let norm = d.f.floats("token_refiner.final_norm.weight")
+    rms_norm(x[..], norm[..], HIDDEN, 0.00001)
+}
+
+priv fn Dit.stream_block(d: Dit, mut g: Gpu, slot: u64, i: u64) needs { C, Vk, std.sys.Stdio } {
+    let b = d.blocks[i]
+    b.gather(d.f.file, d.stage[slot].mapped)
+    g.stream(d.lanes[slot], d.stage[slot].all(), d.slots[slot].all(), b.total)
+}
+
+/// Above 14k tokens a block is split over several submissions, so none can reach the driver's
+/// watchdog; above 20k the attention itself is split by heads.
+priv fn record_first(mut g: Gpu, p: DitPipes, a: Arena, b: Block, blk: Buf, s: Pass) needs { C, Vk, std.sys.Stdio } {
+    g.barrier()
+    record_prepare(mut g, p, a, b, blk, s)
+    if s.l <= 20000 {
+        record_attention(mut g, p, a, s, 0, HEADS)
+        record_output(mut g, p, a, b, blk, s)
+    }
+    if s.l <= 14000 { record_ffn(mut g, p, a, b, blk, s) }
+}
+
+priv fn finish_block(mut g: Gpu, p: DitPipes, a: Arena, b: Block, blk: Buf, s: Pass) needs { C, Vk, std.sys.Stdio } {
+    if s.l <= 14000 { return }
+    if s.l > 20000 {
+        let step: u64 = if s.tau < -100.0 && s.l > 25000 { 8 } else { 14 }
+        let h: u64 = 0
+        while h < HEADS {
+            record_attention(mut g, p, a, s, h, if HEADS - h < step { HEADS - h } else { step })
+            g.finish()
+            h += step
+        }
+        g.barrier()
+        record_output(mut g, p, a, b, blk, s)
+        g.finish()
+    }
+    g.barrier()
+    record_ffn(mut g, p, a, b, blk, s)
+    g.finish()
+}
+
+priv fn Dit.run_blocks(d: Dit, mut g: Gpu, l: u64, mods_stride: u64, exact: u64, tau: f32, reuse: u64) needs { C, Vk, std.sys.Stdio } {
+    let n = d.blocks.len()
+    let batch: u64 = if l > 14000 { 1 } else if l > 7000 { 2 } else { 6 }
+    let i: u64 = 0
+    while i < n {
+        let pass = Pass { l: l, mods_off: i * mods_stride, mods_len: mods_stride, use_rope: true, exact_blocks: exact, recompute: true, tau: tau }
+        if d.blocks[i].resident {
+            let end = i
+            while end < n && end - i < batch && d.blocks[end].resident { end += 1 }
+            for k in i..end {
+                let b = d.blocks[k]
+                let s = Pass { mods_off: k * mods_stride, recompute: k % reuse == 0, ..pass }
+                record_first(mut g, d.pipes, d.arena, b, b.vram, s)
+                if l > 14000 {
+                    g.finish()
+                    finish_block(mut g, d.pipes, d.arena, b, b.vram, s)
+                }
+            }
+            if l <= 14000 { g.finish() }
+            i = end
+        } else {
+            // Double-buffered streaming: the transfer queue fills one slot while the compute queue
+            // runs the block held in the other.
+            let end = i
+            while end < n && !d.blocks[end].resident { end += 1 }
+            d.stream_block(mut g, 0, i)
+            for k in i..end {
+                let slot = (k - i) % 2
+                let b = d.blocks[k]
+                let s = Pass { mods_off: k * mods_stride, recompute: k % reuse == 0, ..pass }
+                record_first(mut g, d.pipes, d.arena, b, d.slots[slot], s)
+                g.submit(d.lanes[slot].sem)
+                if k + 1 < end { d.stream_block(mut g, 1 - slot, k + 1) }
+                g.wait()
+                finish_block(mut g, d.pipes, d.arena, b, d.slots[slot], s)
+            }
+            i = end
+        }
+    }
+}
+
+/// Rows of 96 values, one per 2x2 patch.
+priv fn patchify(video: [f32], s: Shape) -> Vec<f32> {
+    let rows: Vec<f32> = Vec.filled(s.video_tokens() * 96, 0.0)
+    let wl = s.w / 2
+    let hl = s.h / 2
+    for t in 0..s.t {
+        for hy in 0..hl {
+            for wx in 0..wl {
+                let tok = (t * hl + hy) * wl + wx
+                for c in 0..24 {
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            rows[tok * 96 + (c * 2 + dy) * 2 + dx] = video[((c * s.t + t) * s.h + (hy * 2 + dy)) * s.w + (wx * 2 + dx)]
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
+priv fn audio_rows(audio: [f32], s: Shape) -> Vec<f32> {
+    let rows: Vec<f32> = Vec.filled(s.audio_tokens() * 32, 0.0)
+    for ch in 0..2 {
+        for t in 0..s.alen {
+            for c in 0..32 { rows[(ch * s.alen + t) * 32 + c] = audio[(c * 2 + ch) * s.alen + t] }
+        }
+    }
+    rows
+}
+
+/// Positions `(t, y, x)` per token: text, then audio, then video frames.
+pub fn positions(s: Shape) -> Vec<f32> {
+    let frame_rescale: f32 = 5.0 / 3.0
+    let area = (s.h * s.w).to_f32().sqrt()
+    let hl = s.h / 2
+    let wl = s.w / 2
+    let h_ratio = s.h.to_f32() / area
+    let w_ratio = s.w.to_f32() / area
+    let h_axis: Vec<f32> = []
+    for i in 0..hl { h_axis.push((i.to_f32() * (h_ratio / hl.to_f32()) + (1.0 - h_ratio) * 0.5) * 32.0) }
+    let w_axis: Vec<f32> = []
+    for i in 0..wl { w_axis.push((i.to_f32() * (w_ratio / wl.to_f32()) + (1.0 - w_ratio) * 0.5) * 32.0) }
+    let pos: Vec<f32> = Vec.with_capacity(s.tokens() * 3)
+    for i in 0..s.text {
+        pos.push(i.to_f32())
+        pos.push(0.0)
+        pos.push(0.0)
+    }
+    let cursor = s.text.to_f32()
+    let duration: f32 = 0.0
+    for t in 0..s.t { duration += frame_rescale * (if t % 5 == 0 { 1.0 } else { 4.0 }) }
+    for key in 0..2 {
+        if key == 0 && !s.first { continue }
+        if key == 1 && !s.last { continue }
+        let at = if key == 0 { cursor } else { cursor + duration - frame_rescale }
+        for h in 0..hl {
+            for w in 0..wl {
+                pos.push(at)
+                pos.push(h_axis[h])
+                pos.push(w_axis[w])
+            }
+        }
+    }
+    for channel in 0..2 {
+        let w = if channel == 0 { w_axis[0] } else { w_axis[wl - 1] }
+        for t in 0..s.alen {
+            pos.push(cursor + t.to_f32())
+            pos.push(0.0)
+            pos.push(w)
+        }
+    }
+    for t in 0..s.t {
+        for h in 0..hl {
+            for w in 0..wl {
+                pos.push(cursor)
+                pos.push(h_axis[h])
+                pos.push(w_axis[w])
+            }
+        }
+        cursor += frame_rescale * (if t % 5 == 0 { 1.0 } else { 4.0 })
+    }
+    pos
+}
+
+/// Upload the 3D RoPE tables; they depend only on the token positions.
+pub fn Dit.set_positions(d: Dit, mut g: Gpu, s: Shape) needs { C, Vk, std.sys.Stdio } {
+    let pos = positions(s)
+    let freq = d.f.floats("rope.inv_freq")
+    let l = s.tokens()
+    let cos: Vec<f32> = Vec.filled(l * 48, 0.0)
+    let sin: Vec<f32> = Vec.filled(l * 48, 0.0)
+    for t in 0..l {
+        for axis in 0..3 {
+            for k in 0..16 {
+                let a = pos[t * 3 + axis] * freq[k]
+                cos[t * 48 + axis * 16 + k] = a.cos()
+                sin[t * 48 + axis * 16 + k] = a.sin()
+            }
+        }
+    }
+    g.upload(d.io_up, cos[..], d.arena.cos.at(0, l * 48 * 4))
+    g.upload(d.io_up, sin[..], d.arena.sin.at(0, l * 48 * 4))
+}
+
+/// The model's velocity prediction, in the latents' layouts.
+pub struct Velocity { video: Vec<f32>, audio: Vec<f32> }
+
+/// A two-layer timestep embedder.
+priv struct Mlp { in_w: Vec<f32>, in_b: Vec<f32>, out_w: Vec<f32>, out_b: Vec<f32> }
+
+priv fn no_mlp() -> Mlp { Mlp { in_w: [], in_b: [], out_w: [], out_b: [] } }
+
+priv fn load_mlp(f: VelaFile, prefix: str) -> Mlp needs { C, std.sys.Stdio } {
+    Mlp {
+        in_w: f.floats("$prefix.proj_in.weight"), in_b: f.floats("$prefix.proj_in.bias"),
+        out_w: f.floats("$prefix.proj_out.weight"), out_b: f.floats("$prefix.proj_out.bias"),
+    }
+}
+
+priv fn silu(mut v: Vec<f32>) {
+    for i in 0..v.len() { v[i] = v[i] / (1.0 + (0.0 - v[i]).exp()) }
+}
+
+/// Sinusoidal features (cosines, then sines) of each time, through the embedder.
+priv fn run_mlp(m: Mlp, times: [f32], dim: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = times.len()
+    let feat: Vec<f32> = Vec.filled(n * 256, 0.0)
+    let ten_thousand: f32 = 10000.0
+    let ln_period = ten_thousand.ln()
+    for r in 0..n {
+        for i in 0..128 {
+            let a = times[r] * (0.0 - ln_period * i.to_f32() / 128.0).exp()
+            feat[r * 256 + i] = a.cos()
+            feat[r * 256 + 128 + i] = a.sin()
+        }
+    }
+    let mid = linear(feat[..], m.in_w[..], m.in_b[..], n, 256, HIDDEN)
+    silu(mut mid)
+    linear(mid[..], m.out_w[..], m.out_b[..], n, HIDDEN, dim)
+}
+
+/// `SiLU(embedding)` for each timestep row `(t, r)`: a table lookup on the turbo checkpoint,
+/// the two embedders on HyperFlow.
+priv fn Dit.embed_times(d: Dit, t: [f32], r: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = t.len()
+    if d.grid == 0 {
+        let emb = run_mlp(d.clock, t, d.time_dim)
+        if d.two_time {
+            let end = run_mlp(d.endpoint, r, d.time_dim)
+            for i in 0..emb.len() { emb[i] += (end[i] - emb[i]) * d.gate }
+        }
+        silu(mut emb)
+        return emb
+    }
+    let emb: Vec<f32> = Vec.filled(n * d.time_dim, 0.0)
+    for row in 0..n {
+        let at = std.f32.clamp(t[row], 0.0, 1.0) * (d.grid - 1).to_f32()
+        let floor = at.to_u64()
+        let idx = if floor > d.grid - 2 { d.grid - 2 } else { floor }
+        let frac = at - idx.to_f32()
+        for k in 0..d.time_dim {
+            let lo = d.table[idx * d.time_dim + k]
+            let hi = d.table[(idx + 1) * d.time_dim + k]
+            emb[row * d.time_dim + k] = lo + (hi - lo) * frac
+        }
+    }
+    emb
+}
+
+priv fn find_or_add(mut t: Vec<f32>, mut r: Vec<f32>, value: f32, end: f32) -> u64 {
+    for i in 0..t.len() {
+        if t[i] == value && r[i] == end { return i }
+    }
+    t.push(value)
+    r.push(end)
+    t.len() - 1
+}
+
+/// One step's times and attention settings. `t = 1 - sigma`; `r` is the step's end time.
+@derive(Copy)
+pub struct Step { t_v: f32, t_a: f32, r_v: f32, r_a: f32, sigma_a: f32, audio_scale: f32, tau: f32, reuse: u64 }
+
+/// One forward pass. `audio` is already scaled by `sigma_a / sigma_v`; `keys` holds the
+/// conditioning frames' latents, one `[24,1,h,w]` after another.
+pub fn Dit.forward(mut d: Dit, mut g: Gpu, s: Shape, ctx: [f32], keys: [f32], video: [f32], audio: [f32], step: Step) -> Velocity needs { C, Vk, std.sys.Stdio, std.tasks.Tasks } {
+    let l = s.tokens()
+    let n_v = s.video_tokens()
+    let n_a = s.audio_tokens()
+    let n_k = s.key_tokens()
+    let v_emb = linear(patchify(video, s)[..], d.video_w[..], d.video_b[..], n_v, 96, HIDDEN)
+    let a_emb = linear(audio_rows(audio, s)[..], d.audio_w[..], d.audio_b[..], n_a, 32, HIDDEN)
+    let h: Vec<f32> = Vec.with_capacity(l * HIDDEN)
+    for x in ctx { h.push(x) }
+    let key_len = 24 * s.w * s.h
+    for key in 0..s.keys() {
+        let frame = Shape { t: 1, ..s }
+        let rows = patchify(keys[key * key_len..(key + 1) * key_len], frame)
+        for x in linear(rows[..], d.video_w[..], d.video_b[..], frame.video_tokens(), 96, HIDDEN) { h.push(x) }
+    }
+    for x in a_emb { h.push(x) }
+    for x in v_emb { h.push(x) }
+
+    // Timestep rows: video first, then audio and the keyframes where they differ.
+    // Modulation row = time_row * 3 + tag.
+    let times: Vec<f32> = [step.t_v]
+    let ends: Vec<f32> = [step.r_v]
+    let audio_row = find_or_add(mut times, mut ends, step.t_a, step.r_a)
+    let key_t: f32 = if step.t_v > 0.999 { step.t_v } else { 0.999 }
+    let key_row: u64 = if n_k > 0 { find_or_add(mut times, mut ends, key_t, key_t) } else { 0 }
+    let n_t = times.len()
+    let tmod: Vec<u32> = Vec.filled(l, 0)
+    for t in 0..l {
+        tmod[t] = if t < s.text { 1u32 }
+            else if t < s.text + n_k { (key_row * 3).to_u32() }
+            else if t < s.text + n_k + n_a { (audio_row * 3 + 2).to_u32() }
+            else { 0u32 }
+    }
+    C.put_u32(d.io_up.mapped, tmod[..], l * 4)
+    g.transfer(d.io_up.all(), d.arena.tmod.all(), l * 4)
+    g.finish()
+
+    let emb = d.embed_times(times[..], ends[..])
+
+    let stride = (n_t * MODS_ROW * 4 + 255) / 256 * 256
+    let per_block = stride / 4
+    let mods: Vec<f32> = Vec.filled(per_block * d.blocks.len(), 0.0)
+    let dim = d.time_dim
+    let weights = d.adaln_w[..]
+    let biases = d.adaln_b[..]
+    let embv = emb[..]
+    std.tasks.par_for_chunks_mut(mut mods[..], per_block, { b, out =>
+        for n in 0..MODS_ROW {
+            for r in 0..n_t {
+                let sum = biases[b * MODS_ROW + n]
+                for k in 0..dim { sum += embv[r * dim + k] * weights[(b * MODS_ROW + n) * dim + k] }
+                out[r * MODS_ROW + n] = sum
+            }
+        }
+    })
+    g.upload(d.io_up, mods[..], d.arena.mods.at(0, mods.len() * 4))
+
+    d.send_x(mut g, h[..])
+    let exact = (s.text + n_k + n_a + 63) / 64
+    d.run_blocks(mut g, l, stride, exact, step.tau, step.reuse)
+    let out = d.fetch_x(mut g, l * HIDDEN)
+
+    // Final AdaLN norm and the two output heads.
+    let fw = d.f.floats("final_layer.adaln_proj.linear.weight")
+    let fb = d.f.floats("final_layer.adaln_proj.linear.bias")
+    let fmods = linear(emb[..], fw[..], fb[..], n_t, dim, 2 * HIDDEN)
+    let norm = d.f.floats("final_layer.norm.weight")
+
+    let v_norm = final_norm(out[..], s.text + n_k + n_a, n_v, norm[..], fmods[..], 0)
+    let a_norm = final_norm(out[..], s.text + n_k, n_a, norm[..], fmods[..], audio_row * 2 * HIDDEN)
+    let vw = d.f.floats("final_layer.video_out.weight")
+    let vb = d.f.floats("final_layer.video_out.bias")
+    let v_rows = linear(v_norm[..], vw[..], vb[..], n_v, HIDDEN, 96)
+    let aw = d.f.floats("final_layer.audio_out.weight")
+    let ab = d.f.floats("final_layer.audio_out.bias")
+    let a_out = linear(a_norm[..], aw[..], ab[..], n_a, HIDDEN, 32)
+
+    let v_vel: Vec<f32> = Vec.filled(video.len(), 0.0)
+    let wl = s.w / 2
+    let hl = s.h / 2
+    for t in 0..s.t {
+        for hy in 0..hl {
+            for wx in 0..wl {
+                let tok = (t * hl + hy) * wl + wx
+                for c in 0..24 {
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            v_vel[((c * s.t + t) * s.h + (hy * 2 + dy)) * s.w + (wx * 2 + dx)] = 0.0 - v_rows[tok * 96 + (c * 2 + dy) * 2 + dx]
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let k1 = 1.0 - step.audio_scale
+    let k2 = 1.0 + (step.audio_scale - 1.0) * step.sigma_a
+    let a_vel: Vec<f32> = Vec.filled(audio.len(), 0.0)
+    for ch in 0..2 {
+        for t in 0..s.alen {
+            for c in 0..32 {
+                let idx = (c * 2 + ch) * s.alen + t
+                a_vel[idx] = audio[idx] * k1 + (0.0 - a_out[(ch * s.alen + t) * 32 + c]) * k2
+            }
+        }
+    }
+    Velocity { video: v_vel, audio: a_vel }
+}
+
+priv fn final_norm(x: [f32], first: u64, count: u64, weight: [f32], mods: [f32], at: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = Vec.filled(count * HIDDEN, 0.0)
+    std.tasks.par_for_chunks_mut(mut out[..], HIDDEN, { i, row =>
+        let base = (first + i) * HIDDEN
+        let sum = dotn(x, base, x, base, HIDDEN)
+        let inv = 1.0 / (sum / 5376.0 + 0.00001).sqrt()
+        for k in 0..HIDDEN { row[k] = x[base + k] * inv * weight[k] * (1.0 + mods[at + HIDDEN + k]) + mods[at + k] }
+    })
+    out
+}

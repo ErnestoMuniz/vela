@@ -1,0 +1,415 @@
+/// A small Vulkan 1.3 compute context. Vulkan structs are written as arrays of 64-bit words (on
+/// x86_64 every field is naturally aligned inside them), so no struct declarations are needed.
+namespace vela
+
+/// Two `u32` fields that share one 64-bit word.
+pub fn pk(lo: u64, hi: u64) -> u64 { lo | (hi << 32) }
+
+pub fn die(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vela: $msg")
+    assert false
+}
+
+pub fn read_u64(p: u64) -> u64 needs { C } {
+    let v: Vec<u64> = Vec.filled(1, 0)
+    C.get_u64(mut v, p, 8)
+    v[0]
+}
+
+pub fn read_u32(p: u64) -> u32 needs { C } {
+    let v: Vec<u32> = Vec.filled(1, 0)
+    C.get_u32(mut v, p, 4)
+    v[0]
+}
+
+pub fn read_floats(p: u64, n: u64) -> Vec<f32> needs { C } {
+    let v: Vec<f32> = Vec.filled(n, 0.0)
+    C.get_f32(mut v, p, n * 4)
+    v
+}
+
+/// A buffer. `mapped` is zero for device-local memory.
+@derive(Copy)
+pub struct Buf { buf: u64, mem: u64, size: u64, mapped: u64 }
+
+/// A byte range of a buffer, as bound to a shader.
+@derive(Copy)
+pub struct Sl { buf: u64, off: u64, len: u64 }
+
+pub fn Buf.all(b: Buf) -> Sl { Sl { buf: b.buf, off: 0, len: b.size } }
+pub fn Buf.at(b: Buf, off: u64, len: u64) -> Sl { Sl { buf: b.buf, off: off, len: len } }
+
+@derive(Copy)
+pub struct Pipe { pipe: u64, layout: u64, set_layout: u64, pc_bytes: u64 }
+
+pub struct Gpu {
+    device: u64,
+    phys: u64,
+    queue: u64,
+    xfer_queue: u64,
+    family: u64,
+    pool: u64,
+    cb: u64,
+    fence: u64,
+    dpool: u64,
+    scratch: u64,
+    scratch_at: u64,
+    recording: bool,
+    mem_types: Vec<u32>,
+    vram_mib: u64,
+    name: str,
+    shader_dir: str,
+    dispatches: u64,
+    submits: u64,
+    allocated: u64,
+    peak_allocated: u64,
+}
+
+pub const SCRATCH: u64 = 1048576
+pub const WHOLE: u64 = 18446744073709551615
+
+/// Copy a struct into the scratch ring and return its address. Vulkan reads it during the call, so
+/// a ring is enough.
+pub fn Gpu.st(mut g: Gpu, words: [u64]) -> u64 needs { C } {
+    let bytes = words.len() * 8
+    if g.scratch_at + bytes > SCRATCH { g.scratch_at = 0 }
+    let at = g.scratch + g.scratch_at
+    C.put_u64(at, words, bytes)
+    g.scratch_at += (bytes + 15) / 16 * 16
+    at
+}
+
+pub fn Gpu.zeros(mut g: Gpu, bytes: u64) -> u64 needs { C } {
+    if g.scratch_at + bytes > SCRATCH { g.scratch_at = 0 }
+    let at = g.scratch + g.scratch_at
+    C.fill(at, 0, bytes)
+    g.scratch_at += (bytes + 15) / 16 * 16
+    at
+}
+
+pub fn check(code: i32, what: str) needs { std.sys.Stdio } {
+    if code != 0 { die("Vulkan error $code in $what") }
+}
+
+pub fn Gpu.open(shader_dir: str) -> Gpu needs { C, Vk, std.sys.Stdio, std.mem.Arena } {
+    let g = Gpu {
+        device: 0, phys: 0, queue: 0, xfer_queue: 0, family: 0, pool: 0, cb: 0, fence: 0, dpool: 0,
+        scratch: C.malloc(SCRATCH), scratch_at: 0, recording: false, mem_types: [], vram_mib: 0,
+        name: "", shader_dir: shader_dir.clone(), dispatches: 0, submits: 0, allocated: 0, peak_allocated: 0,
+    }
+    let out = C.malloc(64)
+
+    // VkApplicationInfo, VkInstanceCreateInfo
+    let app = g.st([0, 0, 0, 0, 0, pk(0, 4206592)])
+    check(Vk.create_instance(g.st([1, 0, 0, app, 0, 0, 0, 0]), 0, out), "vkCreateInstance")
+    let instance = read_u64(out)
+
+    check(Vk.enumerate_physical(instance, out, 0), "vkEnumeratePhysicalDevices")
+    let n = read_u32(out).to_u64()
+    if n == 0 { die("no Vulkan device") }
+    let list = C.malloc(n * 8)
+    check(Vk.enumerate_physical(instance, out, list), "vkEnumeratePhysicalDevices")
+    let props = C.malloc(4096)
+    let best_score: u64 = 0
+    for i in 0..n {
+        let cand = read_u64(list + i * 8)
+        C.fill(props, 0, 4096)
+        C.put_u32(props, [1000059001], 4)
+        Vk.properties2(cand, props)
+        let kind = read_u32(props + 32)
+        let score: u64 = if kind == 2 { 100 } else if kind == 1 { 50 } else { 10 }
+        if score > best_score {
+            best_score = score
+            g.phys = cand
+            let name: Vec<u8> = Vec.filled(256, 0)
+            C.get_u8(mut name, props + 36, 256)
+            let len: u64 = 0
+            while len < 256 && name[len] != 0 { len += 1 }
+            g.name = std.text.from_utf8_lossy(name[0..len])
+        }
+    }
+
+    // VkPhysicalDeviceMemoryProperties
+    Vk.memory_properties(g.phys, props)
+    let types = read_u32(props).to_u64()
+    for i in 0..types { g.mem_types.push(read_u32(props + 4 + i * 8)) }
+    let heaps = read_u32(props + 260).to_u64()
+    for i in 0..heaps {
+        let size = read_u64(props + 264 + i * 16)
+        let flags = read_u32(props + 272 + i * 16)
+        if flags & 1 != 0 && size / 1048576 > g.vram_mib { g.vram_mib = size / 1048576 }
+    }
+
+    // Features: 16-bit and 8-bit storage, fp16, int8, integer dot product, wave32.
+    let f13 = g.zeros(80)
+    C.put_u32(f13, [53], 4)
+    C.put_u32(f13 + 44, [1, 1], 8)
+    C.put_u32(f13 + 68, [1, 1], 8)
+    let f12 = g.zeros(208)
+    C.put_u32(f12, [51], 4)
+    C.put_u64(f12 + 8, [f13], 8)
+    C.put_u32(f12 + 24, [1], 4)
+    C.put_u32(f12 + 44, [1, 1], 8)
+    let f11 = g.zeros(64)
+    C.put_u32(f11, [49], 4)
+    C.put_u64(f11 + 8, [f12], 8)
+    C.put_u32(f11 + 16, [1], 4)
+    let f2 = g.zeros(240)
+    C.put_u32(f2, [1000059000], 4)
+    C.put_u64(f2 + 8, [f11], 8)
+
+    // Queue family 1 is the async compute family on AMD; family 0 works everywhere else.
+    g.family = if g.name.contains("AMD") { 1 } else { 0 }
+    let prio = g.st([pk(1065353216, 1065353216)])
+    let qci = g.st([2, 0, pk(0, g.family), pk(2, 0), prio])
+    let dci = g.st([3, f2, pk(0, 1), qci, 0, 0, 0, 0, 0])
+    check(Vk.create_device(g.phys, dci, 0, out), "vkCreateDevice")
+    g.device = read_u64(out)
+    Vk.device_queue(g.device, g.family.to_u32(), 0, out)
+    g.queue = read_u64(out)
+    Vk.device_queue(g.device, g.family.to_u32(), 1, out)
+    g.xfer_queue = read_u64(out)
+
+    g.pool = g.new_pool()
+    g.cb = g.new_cb(g.pool)
+    g.fence = g.new_fence()
+    // 65536 storage descriptors, 8192 sets.
+    let sizes = g.st([pk(7, 65536)])
+    check(Vk.create_descriptor_pool(g.device, g.st([33, 0, pk(0, 8192), pk(1, 0), sizes]), 0, out), "vkCreateDescriptorPool")
+    g.dpool = read_u64(out)
+    C.free(out)
+    C.free(list)
+    C.free(props)
+    g
+}
+
+pub fn Gpu.new_pool(mut g: Gpu) -> u64 needs { C, Vk, std.sys.Stdio } {
+    let out = g.zeros(8)
+    check(Vk.create_command_pool(g.device, g.st([39, 0, pk(0, g.family)]), 0, out), "vkCreateCommandPool")
+    read_u64(out)
+}
+
+pub fn Gpu.new_cb(mut g: Gpu, pool: u64) -> u64 needs { C, Vk, std.sys.Stdio } {
+    let out = g.zeros(8)
+    check(Vk.allocate_command_buffers(g.device, g.st([40, 0, pool, pk(0, 1)]), out), "vkAllocateCommandBuffers")
+    read_u64(out)
+}
+
+pub fn Gpu.new_fence(mut g: Gpu) -> u64 needs { C, Vk, std.sys.Stdio } {
+    let out = g.zeros(8)
+    check(Vk.create_fence(g.device, g.st([8, 0, 0]), 0, out), "vkCreateFence")
+    read_u64(out)
+}
+
+pub fn Gpu.new_semaphore(mut g: Gpu) -> u64 needs { C, Vk, std.sys.Stdio } {
+    let out = g.zeros(8)
+    check(Vk.create_semaphore(g.device, g.st([9, 0, 0]), 0, out), "vkCreateSemaphore")
+    read_u64(out)
+}
+
+pub fn Gpu.memory_type(g: Gpu, bits: u32, need: u32, avoid: u32) -> u64 needs { std.sys.Stdio } {
+    for i in 0..g.mem_types.len() {
+        if bits & (1u32 << i.to_u32()) != 0 && g.mem_types[i] & need == need && g.mem_types[i] & avoid == 0 { return i }
+    }
+    for i in 0..g.mem_types.len() {
+        if bits & (1u32 << i.to_u32()) != 0 && g.mem_types[i] & need == need { return i }
+    }
+    die("no suitable Vulkan memory type")
+    0
+}
+
+/// `kind`: 0 device local, 1 host upload, 2 host readback (cached).
+pub fn Gpu.buffer(mut g: Gpu, size: u64, kind: u64) -> Buf needs { C, Vk, std.sys.Stdio } {
+    let size = if size < 16 { 16 } else { (size + 15) / 16 * 16 }
+    let out = g.zeros(8)
+    // storage | transfer src | transfer dst
+    check(Vk.create_buffer(g.device, g.st([12, 0, 0, size, pk(35, 0), 0, 0]), 0, out), "vkCreateBuffer")
+    let buf = read_u64(out)
+    let req = g.zeros(32)
+    Vk.buffer_requirements(g.device, buf, req)
+    let bytes = read_u64(req)
+    let bits = read_u32(req + 16)
+    let need: u32 = if kind == 0 { 1 } else if kind == 1 { 6 } else { 14 }
+    let avoid: u32 = if kind == 0 { 2 } else { 1 }
+    let mt = g.memory_type(bits, need, avoid)
+    let code = Vk.allocate_memory(g.device, g.st([5, 0, bytes, pk(mt, 0)]), 0, out)
+    if code != 0 { die("out of GPU memory allocating $bytes bytes (code $code)") }
+    let mem = read_u64(out)
+    check(Vk.bind_buffer_memory(g.device, buf, mem, 0), "vkBindBufferMemory")
+    let mapped: u64 = 0
+    if kind != 0 {
+        check(Vk.map_memory(g.device, mem, 0, size, 0, out), "vkMapMemory")
+        mapped = read_u64(out)
+    } else {
+        g.allocated += bytes
+        if g.allocated > g.peak_allocated { g.peak_allocated = g.allocated }
+    }
+    Buf { buf: buf, mem: mem, size: size, mapped: mapped }
+}
+
+pub fn Gpu.vram(mut g: Gpu, size: u64) -> Buf needs { C, Vk, std.sys.Stdio } { g.buffer(size, 0) }
+
+pub fn Gpu.release(mut g: Gpu, b: Buf) needs { Vk } {
+    Vk.destroy_buffer(g.device, b.buf, 0)
+    Vk.free_memory(g.device, b.mem, 0)
+    if b.mapped == 0 && g.allocated >= b.size { g.allocated -= b.size }
+}
+
+/// Load `<shader_dir>/<name>.spv` with `n` storage buffers and `pc_bytes` of push constants.
+pub fn Gpu.pipeline(mut g: Gpu, name: str, n: u64, pc_bytes: u64) -> Pipe needs { C, Vk, std.sys.Stdio, std.mem.Arena } {
+    let file = map_file("${g.shader_dir}/$name.spv")
+    let out = g.zeros(8)
+    check(Vk.create_shader_module(g.device, g.st([16, 0, 0, file.len, file.addr]), 0, out), "vkCreateShaderModule")
+    let module = read_u64(out)
+
+    let bindings: Vec<u64> = []
+    for i in 0..n {
+        bindings.push(pk(i, 7))
+        bindings.push(pk(1, 32))
+        bindings.push(0)
+    }
+    let bs = g.st(bindings)
+    check(Vk.create_set_layout(g.device, g.st([32, 0, pk(0, n), bs]), 0, out), "vkCreateDescriptorSetLayout")
+    let set_layout = read_u64(out)
+
+    let range = g.st([pk(32, 0), pk(pc_bytes, 0)])
+    let layouts = g.st([set_layout])
+    let pc_count: u64 = if pc_bytes > 0 { 1 } else { 0 }
+    check(Vk.create_pipeline_layout(g.device, g.st([30, 0, pk(0, 1), layouts, pk(pc_count, 0), range]), 0, out), "vkCreatePipelineLayout")
+    let layout = read_u64(out)
+
+    let subgroup = g.st([1000225001, 0, pk(32, 0)])
+    let entry = g.st([1852399981])
+    // VkComputePipelineCreateInfo embeds the stage create info (flags: require full subgroups).
+    let ci = g.st([29, 0, 0, 18, subgroup, pk(2, 32), module, entry, 0, layout, 0, 0])
+    check(Vk.create_compute_pipelines(g.device, 0, 1, ci, 0, out), "vkCreateComputePipelines $name")
+    let pipe = read_u64(out)
+    file.close()
+    Pipe { pipe: pipe, layout: layout, set_layout: set_layout, pc_bytes: pc_bytes }
+}
+
+pub fn Gpu.begin(mut g: Gpu) needs { C, Vk, std.sys.Stdio } {
+    if !g.recording {
+        check(Vk.begin_command_buffer(g.cb, g.st([42, 0, pk(1, 0), 0])), "vkBeginCommandBuffer")
+        g.recording = true
+    }
+}
+
+/// Record one dispatch.
+pub fn Gpu.run(mut g: Gpu, p: Pipe, bufs: [Sl], pc: [u32], x: u64, y: u64, z: u64) needs { C, Vk, std.sys.Stdio } {
+    g.begin()
+    let out = g.zeros(8)
+    let layouts = g.st([p.set_layout])
+    check(Vk.allocate_sets(g.device, g.st([34, 0, g.dpool, pk(1, 0), layouts]), out), "vkAllocateDescriptorSets")
+    let set = read_u64(out)
+    let infos: Vec<u64> = []
+    for b in bufs {
+        infos.push(b.buf)
+        infos.push(b.off)
+        infos.push(if b.len == 0 { WHOLE } else { (b.len + 3) / 4 * 4 })
+    }
+    let info_at = g.st(infos)
+    let writes: Vec<u64> = []
+    for i in 0..bufs.len() {
+        writes.push(35)
+        writes.push(0)
+        writes.push(set)
+        writes.push(pk(i, 0))
+        writes.push(pk(1, 7))
+        writes.push(0)
+        writes.push(info_at + i * 24)
+        writes.push(0)
+    }
+    let w = g.st(writes)
+    Vk.update_sets(g.device, bufs.len().to_u32(), w, 0, 0)
+    Vk.cmd_bind_pipeline(g.cb, 1, p.pipe)
+    let sets = g.st([set])
+    Vk.cmd_bind_sets(g.cb, 1, p.layout, 0, 1, sets, 0, 0)
+    if p.pc_bytes > 0 {
+        let at = g.zeros(p.pc_bytes)
+        C.put_u32(at, pc, pc.len() * 4)
+        Vk.cmd_push(g.cb, p.layout, 32, 0, p.pc_bytes.to_u32(), at)
+    }
+    Vk.cmd_dispatch(g.cb, x.to_u32(), y.to_u32(), z.to_u32())
+    g.dispatches += 1
+}
+
+/// Make all earlier writes (compute and transfer) visible to everything after.
+pub fn Gpu.barrier(mut g: Gpu) needs { C, Vk, std.sys.Stdio } {
+    g.begin()
+    // src: shader write | transfer write; dst: shader read | write | transfer read
+    let mb = g.st([46, 0, pk(64 | 4096, 32 | 64 | 2048 | 4096)])
+    Vk.cmd_barrier(g.cb, 2048 | 4096, 2048 | 4096, 0, 1, mb, 0, 0, 0, 0)
+}
+
+pub fn Gpu.transfer(mut g: Gpu, src: Sl, dst: Sl, bytes: u64) needs { C, Vk, std.sys.Stdio } {
+    g.begin()
+    Vk.cmd_copy_buffer(g.cb, src.buf, dst.buf, 1, g.st([src.off, dst.off, bytes]))
+}
+
+pub fn Gpu.clear(mut g: Gpu, dst: Sl) needs { C, Vk, std.sys.Stdio } {
+    g.begin()
+    Vk.cmd_fill_buffer(g.cb, dst.buf, dst.off, (dst.len + 3) / 4 * 4, 0)
+}
+
+/// Submit what was recorded. `wait` is a semaphore from the transfer queue, or zero.
+pub fn Gpu.submit(mut g: Gpu, wait: u64) needs { C, Vk, std.sys.Stdio } {
+    g.begin()
+    check(Vk.end_command_buffer(g.cb), "vkEndCommandBuffer")
+    let cbs = g.st([g.cb])
+    let sems = g.st([wait])
+    let stages = g.st([pk(2048 | 4096, 0)])
+    let waits: u64 = if wait == 0 { 0 } else { 1 }
+    let si = g.st([4, 0, pk(waits, 0), sems, stages, pk(1, 0), cbs, 0, 0])
+    check(Vk.queue_submit(g.queue, 1, si, g.fence), "vkQueueSubmit")
+    g.submits += 1
+}
+
+/// Wait for the submitted work and recycle its command buffer and descriptor sets.
+pub fn Gpu.wait(mut g: Gpu) needs { C, Vk, std.sys.Stdio } {
+    let f = g.st([g.fence])
+    check(Vk.wait_fences(g.device, 1, f, 1, WHOLE), "vkWaitForFences (GPU hang or timeout)")
+    check(Vk.reset_fences(g.device, 1, f), "vkResetFences")
+    check(Vk.reset_command_pool(g.device, g.pool, 0), "vkResetCommandPool")
+    check(Vk.reset_descriptor_pool(g.device, g.dpool, 0), "vkResetDescriptorPool")
+    g.recording = false
+}
+
+pub fn Gpu.finish(mut g: Gpu) needs { C, Vk, std.sys.Stdio } {
+    g.submit(0)
+    g.wait()
+}
+
+/// One in-flight copy on the second queue, used to stream weights while the GPU computes.
+@derive(Copy)
+pub struct Lane { pool: u64, cb: u64, sem: u64 }
+
+pub fn Gpu.lane(mut g: Gpu) -> Lane needs { C, Vk, std.sys.Stdio } {
+    let pool = g.new_pool()
+    Lane { pool: pool, cb: g.new_cb(pool), sem: g.new_semaphore() }
+}
+
+pub fn Gpu.stream(mut g: Gpu, lane: Lane, src: Sl, dst: Sl, bytes: u64) needs { C, Vk, std.sys.Stdio } {
+    check(Vk.reset_command_pool(g.device, lane.pool, 0), "vkResetCommandPool")
+    check(Vk.begin_command_buffer(lane.cb, g.st([42, 0, pk(1, 0), 0])), "vkBeginCommandBuffer")
+    Vk.cmd_copy_buffer(lane.cb, src.buf, dst.buf, 1, g.st([src.off, dst.off, bytes]))
+    check(Vk.end_command_buffer(lane.cb), "vkEndCommandBuffer")
+    let cbs = g.st([lane.cb])
+    let sems = g.st([lane.sem])
+    let si = g.st([4, 0, 0, 0, 0, pk(1, 0), cbs, pk(1, 0), sems])
+    check(Vk.queue_submit(g.xfer_queue, 1, si, 0), "vkQueueSubmit (transfer)")
+}
+
+/// Copy host floats into a device buffer and wait.
+pub fn Gpu.upload(mut g: Gpu, stage: Buf, src: [f32], dst: Sl) needs { C, Vk, std.sys.Stdio } {
+    C.put_f32(stage.mapped, src, src.len() * 4)
+    g.transfer(stage.all(), dst, src.len() * 4)
+    g.finish()
+}
+
+pub fn Gpu.download(mut g: Gpu, stage: Buf, src: Sl, n: u64) -> Vec<f32> needs { C, Vk, std.sys.Stdio } {
+    g.barrier()
+    g.transfer(src, stage.all(), n * 4)
+    g.finish()
+    read_floats(stage.mapped, n)
+}

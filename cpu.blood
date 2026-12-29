@@ -1,0 +1,27 @@
+/// Dense CPU matrix products for the small projections around the transformer.
+namespace vela
+
+/// Dot product of any length (the tail past the last multiple of 32 is scalar).
+pub fn dotn(a: [f32], ao: u64, b: [f32], bo: u64, n: u64) -> f32 {
+    let wide = n / 32 * 32
+    let s: f32 = if wide > 0 { dot32(a, ao, b, bo, wide) } else { 0.0 }
+    for i in wide..n { s += a[ao + i] * b[bo + i] }
+    s
+}
+
+/// `Y[M,N] = X[M,K] * W[N,K]^T + bias[N]`, parallel over the output columns.
+pub fn linear(x: [f32], w: [f32], bias: [f32], m: u64, k: u64, n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let cols: Vec<f32> = Vec.filled(m * n, 0.0)
+    std.tasks.par_for_chunks_mut(mut cols[..], m * 8, { chunk, out =>
+        let n0 = chunk * 8
+        for j in 0..out.len() / m {
+            let col = n0 + j
+            for row in 0..m { out[j * m + row] = bias[col] + dotn(x, row * k, w, col * k, k) }
+        }
+    })
+    let y: Vec<f32> = Vec.filled(m * n, 0.0)
+    for col in 0..n {
+        for row in 0..m { y[row * n + col] = cols[col * m + row] }
+    }
+    y
+}

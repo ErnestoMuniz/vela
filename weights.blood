@@ -1,0 +1,61 @@
+/// The `.vela` container: a flat tensor table followed by the weight data.
+namespace vela
+
+@derive(Copy)
+pub struct VEntry { kind: u64, ne0: u64, ne1: u64, off: u64, bytes: u64, sc_off: u64, sc_bytes: u64 }
+
+pub struct VelaFile { file: Mapped, names: Map<str, u64>, entries: Vec<VEntry>, blocks: u64 }
+
+pub fn VelaFile.open(path: str) -> VelaFile needs { C, std.sys.Stdio, std.mem.Arena } {
+    let file = map_file(path)
+    let magic = read_u32(file.addr)
+    if magic != 0x414C4556 && magic != 0x32523348 { die("$path is not a .vela file") }
+    if read_u32(file.addr + 4) != 2 { die("unsupported .vela version in $path") }
+    let n = read_u32(file.addr + 8).to_u64()
+    let names: Map<str, u64> = []
+    let entries: Vec<VEntry> = []
+    let blocks: u64 = 0
+    for i in 0..n {
+        let at = 16 + i * 200
+        let len: u64 = 0
+        let raw: Vec<u8> = Vec.filled(128, 0)
+        C.get_u8(mut raw, file.addr + at, 128)
+        while len < 128 && raw[len] != 0 { len += 1 }
+        let name = std.text.from_utf8_lossy(raw[0..len])
+        if std.text.starts_with(name, "blocks.") {
+            let index: u64 = 0
+            let j: u64 = 7
+            while j < len && raw[j] >= '0' && raw[j] <= '9' {
+                let digit: u8 = raw[j] - '0'
+                index = index * 10 + digit.to_u64()
+                j += 1
+            }
+            if index + 1 > blocks { blocks = index + 1 }
+        }
+        let p = file.addr + at + 128
+        entries.push(VEntry {
+            kind: read_u32(p).to_u64(),
+            ne0: read_u64(p + 8),
+            ne1: read_u64(p + 16),
+            off: read_u64(p + 40),
+            bytes: read_u64(p + 48),
+            sc_off: read_u64(p + 56),
+            sc_bytes: read_u64(p + 64),
+        })
+        names.insert(name, i)
+    }
+    VelaFile { file: file, names: names, entries: entries, blocks: blocks }
+}
+
+pub fn VelaFile.has(v: VelaFile, name: str) -> bool { v.names.get_cloned(name.clone()) is .Some(_) }
+
+pub fn VelaFile.entry(v: VelaFile, name: str) -> VEntry needs { std.sys.Stdio } {
+    if v.names.get_cloned(name.clone()) is .Some(i) { return v.entries[i] }
+    die("tensor missing from .vela: $name")
+    v.entries[0]
+}
+
+pub fn VelaFile.floats(v: VelaFile, name: str) -> Vec<f32> needs { C, std.sys.Stdio } {
+    let e = v.entry(name)
+    read_floats(v.file.addr + e.off, e.bytes / 4)
+}

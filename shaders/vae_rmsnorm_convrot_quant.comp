@@ -90,6 +90,7 @@ void main() {
         }
         barrier();
         rms_scale = s_red[0];
+        barrier(); // every wave must have read it before s_red is reused below
         for (uint j = 0u; j < 8u; ++j) {
             uint col = wave * 256u + j * 32u + lane;
             v[j] = v[j] * rms_scale * NormW[col] * (1.0 / 16.0);

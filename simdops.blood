@@ -1,0 +1,45 @@
+/// The few CPU kernels the runtime needs.
+namespace vela
+
+/// Dot product of `a[ao..ao+n]` and `b[bo..bo+n]`; `n` is a multiple of 32.
+pub fn dot32(a: [f32], ao: u64, b: [f32], bo: u64, n: u64) -> f32 {
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = std.simd.f32x8.splat(0.0)
+    let s2 = std.simd.f32x8.splat(0.0)
+    let s3 = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < n {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, ao + i), std.simd.f32x8.load_slice(b, bo + i), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, ao + i + 8), std.simd.f32x8.load_slice(b, bo + i + 8), s1)
+        s2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, ao + i + 16), std.simd.f32x8.load_slice(b, bo + i + 16), s2)
+        s3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, ao + i + 24), std.simd.f32x8.load_slice(b, bo + i + 24), s3)
+        i += 32
+    }
+    std.simd.f32x8.reduce_add(std.simd.f32x8.add(std.simd.f32x8.add(s0, s1), std.simd.f32x8.add(s2, s3)))
+}
+
+/// Root-mean-square normalization of each `d`-wide row, scaled by `weight`.
+pub fn rms_norm(x: [f32], weight: [f32], d: u64, eps: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(x.len(), 0.0)
+    for row in 0..x.len() / d {
+        let base = row * d
+        let sum: f32 = 0.0
+        for i in 0..d { sum += x[base + i] * x[base + i] }
+        let inv = 1.0 / (sum / d.to_f32() + eps).sqrt()
+        for i in 0..d { out[base + i] = x[base + i] * inv * weight[i] }
+    }
+    out
+}
+
+pub fn bf16_to_f32(v: u32) -> f32 { std.f32.from_bits(v << 16) }
+
+pub fn read_bf16(addr: u64, n: u64) -> Vec<f32> needs { C } {
+    let words: Vec<u32> = Vec.filled((n + 1) / 2, 0)
+    C.get_u32(mut words, addr, n * 2)
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let w = words[i / 2]
+        out[i] = bf16_to_f32(if i % 2 == 0 { w & 65535 } else { w >> 16 })
+    }
+    out
+}

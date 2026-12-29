@@ -93,6 +93,7 @@ void main() {
     }
     barrier();
     const float inv_rms = s_red[0];
+    barrier(); // every wave must have read it before s_red is reused below
 
     uint shift_off = 0u, scale_off = 0u;
     const bool use_adaln = (pc.mod_pair < 2u);

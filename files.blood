@@ -1,0 +1,45 @@
+/// Read-only mappings of the model files.
+namespace vela
+
+@derive(Copy)
+pub struct Mapped { addr: u64, len: u64 }
+
+pub fn map_file(path: str) -> Mapped needs { C, std.sys.Stdio, std.mem.Arena } {
+    let cpath = try { std.ffi.CStr.from_str(path)? } catch { _ => c"" }
+    let fd = C.open(cpath, 0)
+    if fd < 0 { die("cannot open $path") }
+    let len = C.lseek(fd, 0, 2)
+    let addr = C.mmap(0, len.to_u64(), 1, 2, fd, 0)
+    if addr == WHOLE { die("cannot map $path") }
+    let r = C.close(fd)
+    Mapped { addr: addr, len: len.to_u64() }
+}
+
+pub fn Mapped.close(m: Mapped) needs { C } {
+    let r = C.munmap(m.addr, m.len)
+}
+
+/// Drop the pages of a range that will not be read again soon (MADV_DONTNEED).
+pub fn Mapped.drop_pages(m: Mapped, off: u64, len: u64) needs { C } {
+    let start = off / 4096 * 4096
+    let end = (off + len) / 4096 * 4096
+    if end > start { let r = C.madvise(m.addr + start, end - start, 4) }
+}
+
+pub fn Mapped.text(m: Mapped, off: u64, len: u64) -> str needs { C } {
+    let v: Vec<u8> = Vec.filled(len, 0)
+    C.get_u8(mut v, m.addr + off, len)
+    std.text.from_utf8_lossy(v[..])
+}
+
+/// Ask the kernel to start reading a range ahead of its use (MADV_WILLNEED = 3).
+pub fn Mapped.prefetch(m: Mapped, off: u64, len: u64) needs { C } {
+    let start = off / 4096 * 4096
+    let dropped = C.madvise(m.addr + start, off + len - start, 3)
+}
+
+/// Fault a range in with one call instead of page by page (MADV_POPULATE_READ = 22).
+pub fn Mapped.populate(m: Mapped, off: u64, len: u64) needs { C } {
+    let start = off / 4096 * 4096
+    let r = C.madvise(m.addr + start, off + len - start, 22)
+}

@@ -1,0 +1,40 @@
+#version 450
+// One row of [M, D] per workgroup: RMS norm (mode 0) or layer norm (mode 1), times the weight,
+// plus the bias in mode 1. D is a multiple of 4.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 1) readonly buffer Wt { vec4 wt[]; };
+layout(std430, binding = 2) readonly buffer Bs { vec4 bs[]; };
+layout(std430, binding = 3) writeonly buffer Y { vec4 y[]; };
+layout(push_constant) uniform PC { uint M; uint D; uint mode; };
+
+shared float red[64];
+
+float total(float v) {
+    red[gl_LocalInvocationIndex] = v;
+    barrier();
+    float t = 0.0;
+    for (uint i = 0u; i < 64u; i++) t += red[i];
+    barrier();
+    return t;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationIndex, n = D / 4u, base = gl_WorkGroupID.x * n;
+    float mean = 0.0;
+    if (mode == 1u) {
+        float s = 0.0;
+        for (uint i = lid; i < n; i += 64u) s += dot(x[base + i], vec4(1.0));
+        mean = total(s) / float(D);
+    }
+    float q = 0.0;
+    for (uint i = lid; i < n; i += 64u) {
+        vec4 d = x[base + i] - mean;
+        q += dot(d, d);
+    }
+    float inv = inversesqrt(total(q) / float(D) + 0.000001);
+    for (uint i = lid; i < n; i += 64u) {
+        vec4 v = (x[base + i] - mean) * inv * wt[i];
+        y[base + i] = mode == 1u ? v + bs[i] : v;
+    }
+}

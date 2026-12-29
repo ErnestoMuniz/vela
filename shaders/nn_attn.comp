@@ -1,0 +1,72 @@
+#version 450
+// Softmax attention, out [M, HQ, HD]. HQ/HKV query heads share a key head. A query is handled by
+// two invocations of half a head each; a workgroup takes 32 queries of one key head and stages the
+// keys and values through shared memory 16 at a time. HD is a multiple of 8, at most 128.
+#extension GL_KHR_shader_subgroup_clustered : require
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Q { vec4 qb[]; };
+layout(std430, binding = 1) readonly buffer K { vec4 kb_[]; };
+layout(std430, binding = 2) readonly buffer V { vec4 vb[]; };
+layout(std430, binding = 3) writeonly buffer O { vec4 ob[]; };
+// Strides and offsets are in floats.
+layout(push_constant) uniform PC {
+    uint M; uint HQ; uint HKV; uint HD;
+    uint q_stride; uint k_stride; uint v_stride;
+    uint k_off; uint v_off; uint causal; float scale;
+};
+
+shared vec4 sk[16][32];
+shared vec4 sv[16][32];
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    uint rep = HQ / HKV, per = 32u / rep;
+    uint query = lid >> 1, lane = lid & 1u;
+    uint t = gl_WorkGroupID.x * per + query / rep;
+    uint kv = gl_WorkGroupID.y;
+    uint h = kv * rep + query % rep;
+    uint n4 = HD / 4u, half4 = HD / 8u;
+    bool live = t < M;
+    vec4 q[16], o[16];
+    for (uint i = 0u; i < half4; i++) {
+        q[i] = live ? qb[(t * q_stride + h * HD) / 4u + lane * half4 + i] * scale : vec4(0.0);
+        o[i] = vec4(0.0);
+    }
+    uint keys = causal != 0u ? min(M, (gl_WorkGroupID.x + 1u) * per) : M;
+    float top = -1e30, sum = 0.0;
+    for (uint k0 = 0u; k0 < keys; k0 += 16u) {
+        for (uint a = lid; a < 16u * n4; a += 64u) {
+            uint j = a / n4, i = a % n4;
+            bool ok = k0 + j < keys;
+            sk[j][i] = ok ? kb_[((k0 + j) * k_stride + k_off + kv * HD) / 4u + i] : vec4(0.0);
+            sv[j][i] = ok ? vb[((k0 + j) * v_stride + v_off + kv * HD) / 4u + i] : vec4(0.0);
+        }
+        barrier();
+        uint seen = causal != 0u ? min(keys, t + 1u) : keys;
+        uint count = (live && k0 < seen) ? min(16u, seen - k0) : 0u;
+        float sc[16];
+        float high = top;
+        for (uint j = 0u; j < 16u; j++) {
+            float d = 0.0;
+            for (uint i = 0u; i < half4; i++) d += dot(q[i], sk[j][lane * half4 + i]);
+            d = subgroupClusteredAdd(d, 2u);
+            sc[j] = j < count ? d : -1e30;
+            high = max(high, sc[j]);
+        }
+        if (count > 0u) {
+            float shrink = exp(top - high);
+            sum *= shrink;
+            for (uint i = 0u; i < half4; i++) o[i] *= shrink;
+            top = high;
+            for (uint j = 0u; j < count; j++) {
+                float p = exp(sc[j] - top);
+                sum += p;
+                for (uint i = 0u; i < half4; i++) o[i] += p * sv[j][lane * half4 + i];
+            }
+        }
+        barrier();
+    }
+    if (live) {
+        for (uint i = 0u; i < half4; i++) ob[(t * HQ + h) * n4 + lane * half4 + i] = o[i] / sum;
+    }
+}

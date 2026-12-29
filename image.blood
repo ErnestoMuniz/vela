@@ -1,0 +1,27 @@
+/// Keyframe images, decoded and scaled to the generation size by ffmpeg.
+namespace vela
+
+/// `[3, height, width]` values in 0..1. The picture is scaled to cover the frame and centre-cropped.
+pub fn load_image(path: str, width: u64, height: u64, scratch: str) -> Vec<f32> needs { C, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.mem.Arena } {
+    let cmd = std.sys.command("ffmpeg")
+    let fit = "scale=$width:$height:force_original_aspect_ratio=increase,crop=$width:$height"
+    let args: [str; 13] = ["-y", "-loglevel", "error", "-i", path.clone(), "-vf", fit, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24"]
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.args.push(scratch.clone())
+    try {
+        let result = std.sys.Process.run(cmd)?
+    } catch { _ => die("ffmpeg could not read $path") }
+    let m = map_file(scratch.clone())
+    let pixels = width * height
+    if m.len != pixels * 3 { die("$path: ffmpeg wrote ${m.len} bytes, expected ${pixels * 3}") }
+    let raw: Vec<u8> = Vec.filled(m.len, 0)
+    C.get_u8(mut raw, m.addr, m.len)
+    m.close()
+    try { std.sys.Fs.remove(scratch)? } catch { _ => () }
+    let out: Vec<f32> = Vec.filled(pixels * 3, 0.0)
+    let full: f32 = 255.0
+    for p in 0..pixels {
+        for c in 0..3 { out[c * pixels + p] = raw[p * 3 + c].to_f32() / full }
+    }
+    out
+}

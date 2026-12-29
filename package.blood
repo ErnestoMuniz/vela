@@ -1,0 +1,9 @@
+Package {
+    name: "vela"
+    version: "0.2.0"
+    entry: "vela.main"
+    ffi: Ffi {
+        symbols: ["malloc", "free", "memcpy", "memset", "open", "close", "lseek", "mmap", "munmap", "madvise", "vk*"]
+        linux: Link { libs: ["vulkan"] }
+    }
+}

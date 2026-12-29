@@ -1,0 +1,86 @@
+/// GPU kernels of the two prompt encoders. Each call records one dispatch and a barrier; nothing is
+/// submitted here.
+namespace vela
+
+@derive(Copy)
+pub struct Nn { gemm: Pipe, norm: Pipe, rope: Pipe, attn: Pipe, ops: Pipe }
+
+pub fn Nn.open(mut g: Gpu) -> Nn needs { C, Vk, std.sys.Stdio, std.mem.Arena } {
+    Nn {
+        gemm: g.pipeline("nn_gemm", 3, 12),
+        norm: g.pipeline("nn_norm", 4, 12),
+        rope: g.pipeline("nn_rope", 4, 20),
+        attn: g.pipeline("nn_attn", 4, 44),
+        ops: g.pipeline("nn_ops", 2, 20),
+    }
+}
+
+/// `y[m,n] = x[m,k] * w[n,k]^T`, with `w` in f16.
+pub fn Nn.matmul(s: Nn, mut g: Gpu, x: Sl, w: Sl, y: Sl, m: u64, n: u64, k: u64) needs { C, Vk, std.sys.Stdio } {
+    g.run(s.gemm, [x, w, y], [m.to_u32(), n.to_u32(), k.to_u32()], (n + 63) / 64, (m + 63) / 64, 1)
+    g.barrier()
+}
+
+pub fn Nn.rms(s: Nn, mut g: Gpu, x: Sl, weight: Sl, y: Sl, m: u64, d: u64) needs { C, Vk, std.sys.Stdio } {
+    g.run(s.norm, [x, weight, weight, y], [m.to_u32(), d.to_u32(), 0u32], m, 1, 1)
+    g.barrier()
+}
+
+pub fn Nn.layer_norm(s: Nn, mut g: Gpu, x: Sl, weight: Sl, bias: Sl, y: Sl, m: u64, d: u64) needs { C, Vk, std.sys.Stdio } {
+    g.run(s.norm, [x, weight, bias, y], [m.to_u32(), d.to_u32(), 1u32], m, 1, 1)
+    g.barrier()
+}
+
+/// Rotary embedding of the first `turned` of `heads` heads, normalizing first when `norm`.
+pub fn Nn.turn(s: Nn, mut g: Gpu, x: Sl, cos: Sl, sin: Sl, weight: Sl, m: u64, heads: u64, hd: u64, turned: u64, norm: bool) needs { C, Vk, std.sys.Stdio } {
+    let flag: u32 = if norm { 1 } else { 0 }
+    g.run(s.rope, [x, cos, sin, weight], [m.to_u32(), heads.to_u32(), hd.to_u32(), turned.to_u32(), flag], (m * turned + 63) / 64, 1, 1)
+    g.barrier()
+}
+
+/// Where queries, keys and values sit. Strides and offsets are in floats.
+@derive(Copy)
+pub struct Heads { q: u64, kv: u64, hd: u64, q_stride: u64, k_stride: u64, v_stride: u64, k_off: u64, v_off: u64, causal: bool, scale: f32 }
+
+pub fn Nn.attention(s: Nn, mut g: Gpu, q: Sl, k: Sl, v: Sl, out: Sl, m: u64, h: Heads) needs { C, Vk, std.sys.Stdio } {
+    let causal: u32 = if h.causal { 1 } else { 0 }
+    let pc: [u32; 11] = [m.to_u32(), h.q.to_u32(), h.kv.to_u32(), h.hd.to_u32(), h.q_stride.to_u32(), h.k_stride.to_u32(), h.v_stride.to_u32(), h.k_off.to_u32(), h.v_off.to_u32(), causal, h.scale.to_bits()]
+    let per = 32 / (h.q / h.kv)
+    g.run(s.attn, [q, k, v, out], pc, (m + per - 1) / per, h.kv, 1)
+    g.barrier()
+}
+
+priv fn Nn.each(s: Nn, mut g: Gpu, a: Sl, b: Sl, mode: u32, n: u64, a_off: u64, b_off: u64, period: u64) needs { C, Vk, std.sys.Stdio } {
+    let groups = (n + 63) / 64
+    let gx: u64 = if groups > 32768 { 32768 } else { groups }
+    g.run(s.ops, [a, b], [mode, n.to_u32(), a_off.to_u32(), b_off.to_u32(), period.to_u32()], gx, (groups + gx - 1) / gx, 1)
+    g.barrier()
+}
+
+/// `a[a_off..] += b[b_off..]` over `n` values.
+pub fn Nn.add(s: Nn, mut g: Gpu, a: Sl, b: Sl, n: u64, a_off: u64, b_off: u64) needs { C, Vk, std.sys.Stdio } {
+    s.each(mut g, a, b, 0u32, n, a_off, b_off, 0)
+}
+
+pub fn Nn.add_bias(s: Nn, mut g: Gpu, a: Sl, bias: Sl, n: u64, period: u64) needs { C, Vk, std.sys.Stdio } {
+    s.each(mut g, a, bias, 1u32, n, 0, 0, period)
+}
+
+/// `a = silu(a) * b`.
+pub fn Nn.gate(s: Nn, mut g: Gpu, a: Sl, b: Sl, n: u64) needs { C, Vk, std.sys.Stdio } {
+    s.each(mut g, a, b, 2u32, n, 0, 0, 0)
+}
+
+pub fn Nn.gelu(s: Nn, mut g: Gpu, a: Sl, n: u64, erf: bool) needs { C, Vk, std.sys.Stdio } {
+    let mode: u32 = if erf { 4 } else { 3 }
+    s.each(mut g, a, a.other(), mode, n, 0, 0, 0)
+}
+
+/// `n` (even) BF16 or f32 values of `src` to f16 in `dst`.
+pub fn Nn.to_f16(s: Nn, mut g: Gpu, src: Sl, dst: Sl, n: u64, from_bf16: bool) needs { C, Vk, std.sys.Stdio } {
+    let mode: u32 = if from_bf16 { 5 } else { 6 }
+    s.each(mut g, dst, src, mode, n / 2, 0, 0, 0)
+}
+
+/// The same range, for the unused source binding of a one-operand kernel.
+priv fn Sl.other(a: Sl) -> Sl { Sl { buf: a.buf, off: a.off, len: a.len } }

@@ -1,0 +1,399 @@
+/// The Sol-H3 video VAE decoder: 24 windowed-attention blocks, streamed through two VRAM slots.
+namespace vela
+
+priv const DIM: u64 = 2048
+priv const LAYERS: u64 = 24
+priv const EPS: f32 = 0.00001
+priv const WINDOW: u64 = 16
+priv const BLOCK: u64 = 5
+priv const GLOBAL_ROWS: u64 = 5
+priv const CHUNK: u64 = 16384
+
+// Offsets inside one packed block.
+priv const QKV_W: u64 = 0
+priv const QKV_S: u64 = 12582912
+priv const QKV_B: u64 = 12607488
+priv const OUT_W: u64 = 12632064
+priv const OUT_S: u64 = 16826368
+priv const OUT_B: u64 = 16834560
+priv const W1_W: u64 = 16842752
+priv const W1_S: u64 = 50397184
+priv const W1_B: u64 = 50462720
+priv const W2_W: u64 = 50528256
+priv const W2_S: u64 = 67305472
+priv const W2_B: u64 = 67313664
+priv const NORM1: u64 = 67321856
+priv const NORM2: u64 = 67330048
+priv const SCALE1: u64 = 67338240
+priv const SCALE2: u64 = 67346432
+priv const BLOCK_BYTES: u64 = 67354624
+
+@derive(Copy)
+priv struct VaePipes { gemm: Pipe, res: Pipe, norm: Pipe, swiglu: Pipe, rope: Pipe, attn: Pipe, layer_norm: Pipe, project: Pipe }
+
+/// Query/key index lists for one shift of the attention windows.
+priv struct Windows { tiles: Vec<u32>, q: Vec<u32>, k: Vec<u32>, count: u64 }
+
+priv fn emit(mut out: Windows, queries: [u32], keys: [u32]) {
+    let k_off = out.k.len().to_u32()
+    let k_len = keys.len().to_u32()
+    for x in keys { out.k.push(x) }
+    let q0: u64 = 0
+    while q0 < queries.len() {
+        let q_off = out.q.len().to_u32()
+        let len = if queries.len() - q0 < 64 { queries.len() - q0 } else { 64 }
+        for i in 0..len { out.q.push(queries[q0 + i]) }
+        out.tiles.push(q_off)
+        out.tiles.push(len.to_u32())
+        out.tiles.push(k_off)
+        out.tiles.push(k_len)
+        out.count += 1
+        q0 += 64
+    }
+}
+
+priv fn windows(w: u64, h: u64, t: u64, shifted: bool) -> Windows {
+    let out = Windows { tiles: [], q: [], k: [], count: 0 }
+    let frame = w * h
+    let pixels = t * frame
+    let blocks = (t + BLOCK - 1) / BLOCK
+    let shift: u64 = if shifted { 8 } else { 0 }
+    let t_shift: u64 = if shifted { 2 } else { 0 }
+
+    // The global registers of each block attend to the whole block.
+    for b in 0..blocks {
+        let start = b * BLOCK * frame
+        let end = if pixels < start + BLOCK * frame { pixels } else { start + BLOCK * frame }
+        let keys: Vec<u32> = []
+        for r in start..end { keys.push(r.to_u32()) }
+        let queries: Vec<u32> = []
+        for g in 0..GLOBAL_ROWS {
+            let row = (pixels + b * GLOBAL_ROWS + g).to_u32()
+            queries.push(row)
+            keys.push(row)
+        }
+        emit(mut out, queries[..], keys[..])
+    }
+
+    // Spatio-temporal windows, plus the registers of every block they cross. Coordinates are kept
+    // offset by the shift so they stay unsigned.
+    let t0: u64 = 0
+    while t0 < t + t_shift {
+        let first: u64 = if t0 > t_shift { t0 - t_shift } else { 0 }
+        let end = if t0 + BLOCK - t_shift < t { t0 + BLOCK - t_shift } else { t }
+        let y0: u64 = 0
+        while y0 < h + shift {
+            let x0: u64 = 0
+            while x0 < w + shift {
+                let ya: u64 = if y0 > shift { y0 - shift } else { 0 }
+                let yb = if y0 + WINDOW - shift < h { y0 + WINDOW - shift } else { h }
+                let xa: u64 = if x0 > shift { x0 - shift } else { 0 }
+                let xb = if x0 + WINDOW - shift < w { x0 + WINDOW - shift } else { w }
+                let queries: Vec<u32> = []
+                for i in first..end {
+                    for j in ya..yb {
+                        for x in xa..xb { queries.push(((i * h + j) * w + x).to_u32()) }
+                    }
+                }
+                if queries.len() > 0 {
+                    let keys = queries.clone()
+                    for b in first / BLOCK..(end - 1) / BLOCK + 1 {
+                        for g in 0..GLOBAL_ROWS { keys.push((pixels + b * GLOBAL_ROWS + g).to_u32()) }
+                    }
+                    emit(mut out, queries[..], keys[..])
+                }
+                x0 += WINDOW
+            }
+            y0 += WINDOW
+        }
+        t0 += BLOCK
+    }
+    out
+}
+
+/// `(cos, -sin, sin, cos)` for 8 frequencies on each of (time, y, x); registers sit at zero.
+priv fn rope_table(w: u64, h: u64, t: u64, l: u64, shifted: bool) -> Vec<f32> {
+    let two_pi: f32 = 6.2831853
+    let shift: u64 = if shifted { 8 } else { 0 }
+    let t_shift: u64 = if shifted { 2 } else { 0 }
+    let omega: Vec<f32> = []
+    for i in 0..8 { omega.push((0.0 - (i.to_f32() / 8.0) * 4.6051702).exp()) }
+    let pe: Vec<f32> = Vec.filled(l * 24 * 4, 0.0)
+    for row in 0..l {
+        let p: [f32; 3] = [0.0, 0.0, 0.0]
+        if row < w * h * t {
+            let frame = row / (w * h)
+            let y = row / w % h
+            let x = row % w
+            p[0] = (2.0 * ((((frame + t_shift) % BLOCK).to_f32() + 0.5) / 5.0) - 1.0) * two_pi
+            p[1] = (2.0 * ((((y + shift) % WINDOW).to_f32() + 0.5) / 16.0) - 1.0) * two_pi
+            p[2] = (2.0 * ((((x + shift) % WINDOW).to_f32() + 0.5) / 16.0) - 1.0) * two_pi
+        }
+        for axis in 0..3 {
+            for f in 0..8 {
+                let a = p[axis] * omega[f]
+                let at = (row * 24 + axis * 8 + f) * 4
+                pe[at] = a.cos()
+                pe[at + 1] = 0.0 - a.sin()
+                pe[at + 2] = a.sin()
+                pe[at + 3] = a.cos()
+            }
+        }
+    }
+    pe
+}
+
+/// Pack a row-major INT8 `[n, k]` matrix into `[n/128, k/64, 128 x 64]` tiles.
+priv fn pack(src: u64, dst: u64, n: u64, k: u64) needs { C } {
+    let k_tiles = k / 64
+    for tn in 0..n / 128 {
+        for tk in 0..k_tiles {
+            let tile = dst + (tn * k_tiles + tk) * 8192
+            for row in 0..128 { C.blit(tile + row * 64, src + (tn * 128 + row) * k + tk * 64, 64) }
+        }
+    }
+}
+
+priv fn put(dst: u64, v: [f32]) needs { C } { C.put_f32(dst, v, v.len() * 4) }
+
+priv fn pack_block(st: SafeTensors, index: u64, dst: u64) needs { C, std.sys.Stdio } {
+    let prefix = "decoder.blocks.$index."
+    let names: [str; 4] = ["attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2"]
+    let rows: [u64; 4] = [6144, 2048, 16384, 2048]
+    let cols: [u64; 4] = [2048, 2048, 2048, 8192]
+    let w_at: [u64; 4] = [QKV_W, OUT_W, W1_W, W2_W]
+    let s_at: [u64; 4] = [QKV_S, OUT_S, W1_S, W2_S]
+    let b_at: [u64; 4] = [QKV_B, OUT_B, W1_B, W2_B]
+    for i in 0..4 {
+        pack(st.addr("$prefix${names[i]}.weight"), dst + w_at[i], rows[i], cols[i])
+        put(dst + s_at[i], st.floats("$prefix${names[i]}.weight_scale")[..])
+        put(dst + b_at[i], st.floats("$prefix${names[i]}.bias")[..])
+    }
+    put(dst + NORM1, st.floats("${prefix}norm1.weight")[..])
+    put(dst + NORM2, st.floats("${prefix}norm2.weight")[..])
+    put(dst + SCALE1, st.floats("${prefix}scale1")[..])
+    put(dst + SCALE2, st.floats("${prefix}scale2")[..])
+}
+
+priv struct VaeBufs {
+    x: Buf, big: Buf, aq: Buf, asc: Buf, q: Buf, k: Buf, v: Buf,
+    pe0: Buf, pe1: Buf, t0: Buf, q0: Buf, k0: Buf, t1: Buf, q1: Buf, k1: Buf,
+    slots: [Buf; 2],
+}
+
+priv fn record(mut g: Gpu, p: VaePipes, b: VaeBufs, blk: Buf, l: u64, shifted: bool, tiles: u64) needs { C, Vk, std.sys.Stdio } {
+    let l32 = l.to_u32()
+    let x = b.x.all()
+    let aq2 = b.aq.at(0, l * DIM)
+    let asc = b.asc.all()
+    let qkv = b.big.at(0, l * 6144 * 2)
+    let attn_o = b.big.at(0, l * DIM * 4)
+    g.barrier()
+    let norm_pc: [u32; 3] = [l32, 0, EPS.to_bits()]
+    g.run(p.norm, [x, blk.at(NORM1, 8192), aq2, asc], norm_pc, l, 1, 1)
+    g.barrier()
+    let qkv_pc: [u32; 3] = [l32, 6144, 2048]
+    g.run(p.gemm, [aq2, asc, blk.at(QKV_W, 12582912), blk.at(QKV_S, 24576), blk.at(QKV_B, 24576), qkv], qkv_pc, 48, (l + 127) / 128, 1)
+    g.barrier()
+    let pe = if shifted { b.pe1.all() } else { b.pe0.all() }
+    let rope_pc: [u32; 2] = [l32, EPS.to_bits()]
+    g.run(p.rope, [qkv, pe, b.q.all(), b.k.all(), b.v.all()], rope_pc, l, 32, 1)
+    g.barrier()
+    let attn_pc: [u32; 2] = [l32, tiles.to_u32()]
+    let ti = if shifted { b.t1.all() } else { b.t0.all() }
+    let qi = if shifted { b.q1.all() } else { b.q0.all() }
+    let ki = if shifted { b.k1.all() } else { b.k0.all() }
+    g.run(p.attn, [b.q.all(), b.k.all(), b.v.all(), ti, qi, ki, attn_o], attn_pc, tiles, 32, 1)
+    g.barrier()
+    let post_pc: [u32; 3] = [l32, 1, EPS.to_bits()]
+    g.run(p.norm, [attn_o, blk.at(NORM1, 8192), aq2, asc], post_pc, l, 1, 1)
+    g.barrier()
+    let out_pc: [u32; 3] = [l32, 2048, 2048]
+    g.run(p.res, [aq2, asc, blk.at(OUT_W, 4194304), blk.at(OUT_S, 8192), blk.at(OUT_B, 8192), blk.at(SCALE1, 8192), x], out_pc, 16, (l + 127) / 128, 1)
+    g.barrier()
+    let m0: u64 = 0
+    while m0 < l {
+        let mc = if l - m0 < CHUNK { l - m0 } else { CHUNK }
+        let mc32 = mc.to_u32()
+        let xc = b.x.at(m0 * DIM * 4, mc * DIM * 4)
+        let small = b.aq.at(0, mc * DIM)
+        let wide = b.aq.at(0, mc * 8192)
+        let sc = b.asc.at(0, mc * 4)
+        let w1 = b.big.at(0, mc * 16384 * 2)
+        let n_pc: [u32; 3] = [mc32, 0, EPS.to_bits()]
+        g.run(p.norm, [xc, blk.at(NORM2, 8192), small, sc], n_pc, mc, 1, 1)
+        g.barrier()
+        let w1_pc: [u32; 3] = [mc32, 16384, 2048]
+        g.run(p.gemm, [small, sc, blk.at(W1_W, 33554432), blk.at(W1_S, 65536), blk.at(W1_B, 65536), w1], w1_pc, 128, (mc + 127) / 128, 1)
+        g.barrier()
+        let sw_pc: [u32; 1] = [mc32]
+        g.run(p.swiglu, [w1, wide, sc], sw_pc, mc, 1, 1)
+        g.barrier()
+        let w2_pc: [u32; 3] = [mc32, 2048, 8192]
+        g.run(p.res, [wide, sc, blk.at(W2_W, 16777216), blk.at(W2_S, 8192), blk.at(W2_B, 8192), blk.at(SCALE2, 8192), xc], w2_pc, 16, (mc + 127) / 128, 1)
+        g.barrier()
+        m0 += CHUNK
+    }
+}
+
+/// `post_quant_conv` (24->24), `x_embedder` (24->2048) and the register tokens.
+priv fn embed(st: SafeTensors, latents: [f32], n: u64, l: u64) -> Vec<f32> needs { C, std.sys.Stdio, std.tasks.Tasks } {
+    let pq_w = st.floats("post_quant_conv.weight")
+    let pq_b = st.floats("post_quant_conv.bias")
+    let rows: Vec<f32> = Vec.filled(n * 24, 0.0)
+    for tok in 0..n {
+        for oc in 0..24 {
+            let sum = pq_b[oc]
+            for ic in 0..24 { sum += latents[ic * n + tok] * pq_w[oc * 24 + ic] }
+            rows[tok * 24 + oc] = sum
+        }
+    }
+    let w = st.floats("decoder.x_embedder.weight")
+    let bias = st.floats("decoder.x_embedder.bias")
+    let h = linear(rows[..], w[..], bias[..], n, 24, DIM)
+    let registers = st.floats("decoder.register_tokens")
+    let blocks = (l - n) / GLOBAL_ROWS
+    for b in 0..l - n {
+        for d in 0..DIM { h.push(0.0) }
+    }
+    for b in 0..blocks {
+        for i in 0..4 * DIM { h[(n + b * GLOBAL_ROWS) * DIM + i] = registers[i] }
+    }
+    h
+}
+
+priv fn send_words(mut g: Gpu, stage: Buf, words: [u32], dst: Buf) needs { C, Vk, std.sys.Stdio } {
+    C.put_u32(stage.mapped, words, words.len() * 4)
+    g.transfer(stage.all(), dst.all(), words.len() * 4)
+    g.finish()
+}
+
+/// Decoded pixels as packed RGB24, frame after frame.
+pub struct Video { width: u64, height: u64, frames: u64, rgb: Vec<u8> }
+
+priv fn channel_byte(v: f32, c: u64) -> u8 {
+    let mean: f32 = if c == 0 { 0.485 } else if c == 1 { 0.456 } else { 0.406 }
+    let dev: f32 = if c == 0 { 0.229 } else if c == 1 { 0.224 } else { 0.225 }
+    (std.f32.clamp(v * dev + mean, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+}
+
+/// Decode latents `[24, t, h, w]` (already denormalized).
+pub fn decode_video(mut g: Gpu, path: str, latents: [f32], w: u64, h: u64, t: u64) -> Video needs { C, Vk, std.sys.Stdio, std.mem.Arena, std.tasks.Tasks } {
+    let st = SafeTensors.open(path)
+    let p = VaePipes {
+        gemm: g.pipeline("vae_w8a8_128x128_f16", 6, 12),
+        res: g.pipeline("vae_w8a8_128x128_res", 7, 12),
+        norm: g.pipeline("vae_rmsnorm_convrot_quant", 4, 12),
+        swiglu: g.pipeline("vae_swiglu_convrot_quant", 3, 4),
+        rope: g.pipeline("vae_qk_rope", 5, 8),
+        attn: g.pipeline("vae_sol_attn", 7, 8),
+        layer_norm: g.pipeline("vae_layernorm", 4, 8),
+        project: g.pipeline("vae_fp16_gemm", 4, 12),
+    }
+    let n = w * h * t
+    let l = n + (t + BLOCK - 1) / BLOCK * GLOBAL_ROWS
+    let h_init = embed(st, latents, n, l)
+    let tab0 = windows(w, h, t, false)
+    let tab1 = windows(w, h, t, true)
+    let ffn = if l < CHUNK { l } else { CHUNK }
+    let big_a = l * DIM * 4 * 2
+    let big_b = ffn * 16384 * 2
+    let aq_a = l * DIM
+    let aq_b = ffn * 8192
+    let b = VaeBufs {
+        x: g.vram(l * DIM * 4),
+        big: g.vram(if big_a > big_b { big_a } else { big_b }),
+        aq: g.vram(if aq_a > aq_b { aq_a } else { aq_b }),
+        asc: g.vram(l * 4),
+        q: g.vram(l * DIM * 2), k: g.vram(l * DIM * 2), v: g.vram(l * DIM * 2),
+        pe0: g.vram(l * 384), pe1: g.vram(l * 384),
+        t0: g.vram(tab0.tiles.len() * 4), q0: g.vram(tab0.q.len() * 4), k0: g.vram(tab0.k.len() * 4),
+        t1: g.vram(tab1.tiles.len() * 4), q1: g.vram(tab1.q.len() * 4), k1: g.vram(tab1.k.len() * 4),
+        slots: [g.vram(BLOCK_BYTES), g.vram(BLOCK_BYTES)],
+    }
+    let up = g.buffer(l * DIM * 4, 1)
+    let stage: [Buf; 2] = [g.buffer(BLOCK_BYTES, 1), g.buffer(BLOCK_BYTES, 1)]
+    g.upload(up, h_init[..], b.x.at(0, l * DIM * 4))
+    g.upload(up, rope_table(w, h, t, l, false)[..], b.pe0.at(0, l * 384))
+    g.upload(up, rope_table(w, h, t, l, true)[..], b.pe1.at(0, l * 384))
+    send_words(mut g, up, tab0.tiles[..], b.t0)
+    send_words(mut g, up, tab0.q[..], b.q0)
+    send_words(mut g, up, tab0.k[..], b.k0)
+    send_words(mut g, up, tab1.tiles[..], b.t1)
+    send_words(mut g, up, tab1.q[..], b.q1)
+    send_words(mut g, up, tab1.k[..], b.k1)
+
+    let lanes: [Lane; 2] = [g.lane(), g.lane()]
+    pack_block(st, 0, stage[0].mapped)
+    g.stream(lanes[0], stage[0].all(), b.slots[0].all(), BLOCK_BYTES)
+    for i in 0..LAYERS {
+        let s = i % 2
+        record(mut g, p, b, b.slots[s], l, s != 0, if s != 0 { tab1.count } else { tab0.count })
+        g.submit(lanes[s].sem)
+        if i + 1 < LAYERS {
+            pack_block(st, i + 1, stage[1 - s].mapped)
+            g.stream(lanes[1 - s], stage[1 - s].all(), b.slots[1 - s].all(), BLOCK_BYTES)
+        }
+        g.wait()
+    }
+
+    // Final LayerNorm and projection to 4x16x16 RGB patches, FP16.
+    let ln_w = g.vram(8192)
+    let ln_b = g.vram(8192)
+    let out_bytes = st.bytes("decoder.proj_out.weight")
+    let pw = g.vram(out_bytes)
+    let pb = g.vram(3072 * 4)
+    g.upload(up, st.floats("decoder.norm_out.weight")[..], ln_w.all())
+    g.upload(up, st.floats("decoder.norm_out.bias")[..], ln_b.all())
+    C.blit(up.mapped, st.addr("decoder.proj_out.weight"), out_bytes)
+    g.transfer(up.all(), pw.all(), out_bytes)
+    g.finish()
+    g.upload(up, st.floats("decoder.proj_out.bias")[..], pb.all())
+
+    let patches: Vec<u32> = Vec.filled(n * 1536, 0)
+    let down = g.buffer(ffn * 6144, 2)
+    let m0: u64 = 0
+    while m0 < n {
+        let mc = if n - m0 < CHUNK { n - m0 } else { CHUNK }
+        let normed = b.aq.at(0, mc * DIM * 4)
+        let ln_pc: [u32; 2] = [mc.to_u32(), EPS.to_bits()]
+        g.run(p.layer_norm, [b.x.at(m0 * DIM * 4, mc * DIM * 4), ln_w.all(), ln_b.all(), normed], ln_pc, mc, 1, 1)
+        g.barrier()
+        let out = b.big.at(0, mc * 6144)
+        let pr_pc: [u32; 3] = [mc.to_u32(), 3072, 2048]
+        g.run(p.project, [normed, pw.all(), pb.all(), out], pr_pc, 48, (mc + 63) / 64, 1)
+        g.barrier()
+        g.transfer(out, down.all(), mc * 6144)
+        g.finish()
+        C.get_u32(mut patches[m0 * 1536..(m0 + mc) * 1536], down.mapped, mc * 6144)
+        m0 += CHUNK
+    }
+
+    // Unpatchify; each block of 5 latent frames yields 17 frames (its first 3 are dropped).
+    let width = w * 16
+    let height = h * 16
+    let frames = t * 4 - (t + BLOCK - 1) / BLOCK * 3
+    let rgb: Vec<u8> = Vec.filled(frames * width * height * 3, 0)
+    let data = patches[..]
+    std.tasks.par_for_chunks_mut(mut rgb[..], width * height * 3, { f, frame =>
+        let inside = f % 17 + 3
+        let latent = f / 17 * BLOCK + inside / 4
+        let dt = inside % 4
+        for y in 0..height {
+            for x in 0..width {
+                let tok = (latent * h + y / 16) * w + x / 16
+                for c in 0..3 {
+                    let at = tok * 3072 + ((c * 4 + dt) * 16 + y % 16) * 16 + x % 16
+                    let word = data[at / 2]
+                    let half = if at % 2 == 0 { word & 65535 } else { word >> 16 }
+                    frame[(y * width + x) * 3 + c] = channel_byte(f16_to_f32(half), c)
+                }
+            }
+        }
+    })
+
+    for buf in [b.x, b.big, b.aq, b.asc, b.q, b.k, b.v, b.pe0, b.pe1, b.t0, b.q0, b.k0, b.t1, b.q1, b.k1, b.slots[0], b.slots[1], up, stage[0], stage[1], ln_w, ln_b, pw, pb, down] {
+        g.release(buf)
+    }
+    Video { width: width, height: height, frames: frames, rgb: rgb }
+}

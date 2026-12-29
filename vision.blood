@@ -1,0 +1,265 @@
+/// Qwen3-VL-32B vision tower, run on the keyframes of a first/last-frame generation. The blocks run
+/// on the GPU; the weights (BF16 in the file, f16 in VRAM) are loaded once for all images.
+namespace vela
+
+priv const V_H: u64 = 1152
+priv const V_HEADS: u64 = 16
+priv const V_HD: u64 = 72
+priv const V_FFN: u64 = 4304
+priv const V_MERGED: u64 = 4608
+priv const PATCH: u64 = 16
+
+/// One image as the language model sees it: `gh * gw / 4` tokens of 5120 values, plus the three
+/// DeepStack features that are added back after its first three layers.
+pub struct ImageEmbed { tokens: Vec<f32>, deep: Vec<Vec<f32>>, gh: u64, gw: u64 }
+
+pub fn ImageEmbed.len(i: ImageEmbed) -> u64 { i.gh * i.gw / 4 }
+
+/// A weight matrix in VRAM, with its bias.
+@derive(Copy)
+priv struct Linear { w: Buf, b: Buf, k: u64, n: u64 }
+
+priv struct Norm { w: Buf, b: Buf }
+
+priv struct Vit { mm: bool, out: u64, nn: Nn, stage: Buf, raw: Buf, names: Map<str, u64>, linears: Vec<Linear>, norm_names: Map<str, u64>, norms: Vec<Norm> }
+
+priv const V_STAGE: u64 = 40000000
+
+/// `visual.*` (the 32B GGUF) or llama.cpp's mmproj names (the 8B projector).
+priv fn Vit.name(v: Vit, canonical: str) -> str {
+    if !v.mm { return canonical.clone() }
+    let n = canonical.clone()
+    for k in 0..3 { n = std.text.replace(n, "visual.deepstack_merger_list.$k.linear_fc", "v.deepstack.${8 * (k + 1)}.fc") }
+    for k in 0..3 { n = std.text.replace(n, "visual.deepstack_merger_list.$k.", "v.deepstack.${8 * (k + 1)}.") }
+    n = std.text.replace(n, "visual.merger.norm", "v.post_ln")
+    n = std.text.replace(n, "visual.merger.linear_fc1", "mm.0")
+    n = std.text.replace(n, "visual.merger.linear_fc2", "mm.2")
+    n = std.text.replace(n, "visual.blocks.", "v.blk.")
+    n = std.text.replace(n, ".norm1", ".ln1")
+    n = std.text.replace(n, ".norm2", ".ln2")
+    n = std.text.replace(n, ".attn.qkv", ".attn_qkv")
+    n = std.text.replace(n, ".attn.proj", ".attn_out")
+    n = std.text.replace(n, ".mlp.linear_fc1", ".ffn_up")
+    std.text.replace(n, ".mlp.linear_fc2", ".ffn_down")
+}
+
+priv fn Vit.open(mut g: Gpu, mm: bool, out: u64) -> Vit needs { C, Vk, std.sys.Stdio, std.mem.Arena } {
+    Vit { mm: mm, out: out, nn: Nn.open(mut g), stage: g.buffer(V_STAGE * 4, 1), raw: g.vram(V_STAGE * 2), names: [], linears: [], norm_names: [], norms: [] }
+}
+
+priv fn Vit.close(v: Vit, mut g: Gpu) needs { Vk } {
+    g.release(v.stage)
+    g.release(v.raw)
+    for l in v.linears {
+        g.release(l.w)
+        g.release(l.b)
+    }
+    for i in 0..v.norms.len() {
+        g.release(v.norms[i].w)
+        g.release(v.norms[i].b)
+    }
+}
+
+priv fn Vit.floats(v: Vit, mut g: Gpu, x: [f32]) -> Buf needs { C, Vk, std.sys.Stdio } {
+    let b = g.vram(x.len() * 4)
+    g.upload(v.stage, x, b.at(0, x.len() * 4))
+    b
+}
+
+/// `name.weight` and `name.bias`, uploaded on first use.
+priv fn Vit.linear(mut v: Vit, mut g: Gpu, gg: Gguf, name: str) -> Linear needs { C, Vk, std.sys.Stdio } {
+    if v.names.get_cloned(name.clone()) is .Some(i) { return v.linears[i] }
+    let file_name = v.name(name.clone())
+    let t = gg.tensor("$file_name.weight")
+    let count = t.ne0 * t.ne1
+    let w = g.vram(count * 2)
+    C.blit(v.stage.mapped, t.addr, count * 2)
+    if t.kind == 1 {
+        g.transfer(v.stage.all(), w.all(), count * 2)
+    } else {
+        g.transfer(v.stage.all(), v.raw.all(), count * 2)
+        g.barrier()
+        v.nn.to_f16(mut g, v.raw.all(), w.all(), count, true)
+    }
+    g.finish()
+    let bias = gg.floats("$file_name.bias")
+    let l = Linear { w: w, b: v.floats(mut g, bias[..]), k: t.ne0, n: t.ne1 }
+    v.names.insert(name.clone(), v.linears.len())
+    v.linears.push(l)
+    l
+}
+
+/// Record `y = x * W^T + b` over `m` rows.
+priv fn Vit.apply(mut v: Vit, mut g: Gpu, gg: Gguf, name: str, x: Sl, y: Sl, m: u64) needs { C, Vk, std.sys.Stdio } {
+    let l = v.linear(mut g, gg, name)
+    v.nn.matmul(mut g, x, l.w.all(), y, m, l.n, l.k)
+    v.nn.add_bias(mut g, y, l.b.all(), m * l.n, l.n)
+}
+
+/// Record the layer norm `name` of `m` rows of `d`.
+priv fn Vit.norm(mut v: Vit, mut g: Gpu, gg: Gguf, name: str, x: Sl, y: Sl, m: u64, d: u64) needs { C, Vk, std.sys.Stdio } {
+    let at: u64 = 0
+    if v.norm_names.get_cloned(name.clone()) is .Some(i) { at = i }
+    else {
+        let file_name = v.name(name.clone())
+        let w = gg.floats("$file_name.weight")
+        let b = gg.floats("$file_name.bias")
+        let wb = v.floats(mut g, w[..])
+        let bb = v.floats(mut g, b[..])
+        at = v.norms.len()
+        v.norm_names.insert(name.clone(), at)
+        v.norms.push(Norm { w: wb, b: bb })
+    }
+    v.nn.layer_norm(mut g, x, v.norms[at].w.all(), v.norms[at].b.all(), y, m, d)
+}
+
+/// Encode images given as `[3, height, width]` values in -1..1; both sides are multiples of 32.
+pub fn encode_images(mut g: Gpu, gg: Gguf, pictures: [Vec<f32>], width: u64, height: u64) -> Vec<ImageEmbed> needs { C, Vk, std.sys.Stdio, std.mem.Arena } {
+    let mm = gg.has("v.patch_embd.weight")
+    let v = Vit.open(mut g, mm, if mm { 4096 } else { 5120 })
+    let out: Vec<ImageEmbed> = []
+    for i in 0..pictures.len() { out.push(v.encode(mut g, gg, pictures[i][..], width, height)) }
+    v.close(mut g)
+    out
+}
+
+priv fn Vit.encode(mut v: Vit, mut g: Gpu, gg: Gguf, rgb: [f32], width: u64, height: u64) -> ImageEmbed needs { C, Vk, std.sys.Stdio } {
+    let gh = height / PATCH
+    let gw = width / PATCH
+    let m = gh * gw
+
+    // Patches in 2x2 merge-block order.
+    let px: u64 = 3 * PATCH * PATCH
+    let patches: Vec<f32> = Vec.filled(m * px, 0.0)
+    let py: Vec<u64> = Vec.filled(m, 0)
+    let pxx: Vec<u64> = Vec.filled(m, 0)
+    let n: u64 = 0
+    for bh in 0..gh / 2 {
+        for bw in 0..gw / 2 {
+            for iy in 0..2 {
+                for ix in 0..2 {
+                    py[n] = bh * 2 + iy
+                    pxx[n] = bw * 2 + ix
+                    for c in 0..3 {
+                        for y in 0..PATCH {
+                            for x in 0..PATCH {
+                                patches[n * px + (c * PATCH + y) * PATCH + x] = rgb[(c * height + py[n] * PATCH + y) * width + pxx[n] * PATCH + x]
+                            }
+                        }
+                    }
+                    n += 1
+                }
+            }
+        }
+    }
+
+    // A still image fills both temporal halves of the 3-D patch convolution: add the two kernels.
+    let kernel: Vec<f32> = Vec.filled(V_H * px, 0.0)
+    if v.mm {
+        // The projector keeps the two temporal halves as separate tensors.
+        let first = gg.floats("v.patch_embd.weight")
+        let second = gg.floats("v.patch_embd.weight.1")
+        for i in 0..V_H * px { kernel[i] = first[i] + second[i] }
+    } else {
+        let raw = gg.floats("visual.patch_embed.proj.weight")
+        for oc in 0..V_H {
+            for c in 0..3 {
+                let at = (oc * 3 + c) * 2 * 256
+                for p in 0..256 { kernel[oc * px + c * 256 + p] = raw[at + p] + raw[at + 256 + p] }
+            }
+        }
+    }
+    let pixels_in = v.floats(mut g, patches[..])
+    let kernel32 = v.floats(mut g, kernel[..])
+    let kernel16 = g.vram(kernel.len() * 2)
+    let xb = g.vram(m * V_H * 4)
+    v.nn.to_f16(mut g, kernel32.all(), kernel16.all(), kernel.len(), false)
+    v.nn.matmul(mut g, pixels_in.all(), kernel16.all(), xb.all(), m, V_H, px)
+    // `down` also receives the m x 1152 patch features.
+    let down = g.buffer(m / 4 * 5120 * 4, 2)
+    let x = g.download(down, xb.at(0, m * V_H * 4), m * V_H)
+    for b in [pixels_in, kernel32, kernel16] { g.release(b) }
+    let pb = gg.floats(if v.mm { "v.patch_embd.bias" } else { "visual.patch_embed.proj.bias" })
+
+    // Learned position table (48x48), resampled bilinearly with aligned corners.
+    let pos = gg.floats(if v.mm { "v.position_embd.weight" } else { "visual.pos_embed.weight" })
+    let side: u64 = 48
+    for t in 0..m {
+        let hp: f32 = (side - 1).to_f32() * py[t].to_f32() / (gh - 1).to_f32()
+        let wp: f32 = (side - 1).to_f32() * pxx[t].to_f32() / (gw - 1).to_f32()
+        let h0 = hp.to_u64()
+        let w0 = wp.to_u64()
+        let h1 = if h0 + 1 < side { h0 + 1 } else { side - 1 }
+        let w1 = if w0 + 1 < side { w0 + 1 } else { side - 1 }
+        let dh = hp - h0.to_f32()
+        let dw = wp - w0.to_f32()
+        for i in 0..V_H {
+            x[t * V_H + i] += pb[i]
+                + pos[(h0 * side + w0) * V_H + i] * ((1.0 - dh) * (1.0 - dw))
+                + pos[(h0 * side + w1) * V_H + i] * ((1.0 - dh) * dw)
+                + pos[(h1 * side + w0) * V_H + i] * (dh * (1.0 - dw))
+                + pos[(h1 * side + w1) * V_H + i] * (dh * dw)
+        }
+    }
+
+    // 2-D rotary embedding: half of the angles follow the row, half the column.
+    let cos: Vec<f32> = Vec.filled(m * 36, 0.0)
+    let sin: Vec<f32> = Vec.filled(m * 36, 0.0)
+    let ten_thousand: f32 = 10000.0
+    let ln_theta = ten_thousand.ln()
+    for t in 0..m {
+        for i in 0..36 {
+            let at = if i < 18 { py[t] } else { pxx[t] }
+            let a = at.to_f32() * (0.0 - ln_theta * (i % 18).to_f32() / 18.0).exp()
+            cos[t * 36 + i] = a.cos()
+            sin[t * 36 + i] = a.sin()
+        }
+    }
+
+    let quarter = m / 4
+    let cb = v.floats(mut g, cos[..])
+    let sb = v.floats(mut g, sin[..])
+    g.upload(v.stage, x[..], xb.at(0, m * V_H * 4))
+    let nb = g.vram(m * V_H * 4)
+    let qkv = g.vram(m * 3 * V_H * 4)
+    let ab = g.vram(m * V_H * 4)
+    let ob = g.vram(m * V_H * 4)
+    let up = g.vram(m * V_FFN * 4)
+    let mb = g.vram(quarter * V_MERGED * 4)
+    let mid = g.vram(quarter * V_MERGED * 4)
+    let tail = g.vram(quarter * v.out * 4)
+    let heads = Heads { q: V_HEADS, kv: V_HEADS, hd: V_HD, q_stride: 3 * V_H, k_stride: 3 * V_H, v_stride: 3 * V_H, k_off: V_H, v_off: 2 * V_H, causal: false, scale: 0.11785113019775793 }
+
+    let deep: Vec<Vec<f32>> = []
+    for layer in 0..27 {
+        let p = "visual.blocks.$layer."
+        v.norm(mut g, gg, "${p}norm1", xb.all(), nb.all(), m, V_H)
+        v.apply(mut g, gg, "${p}attn.qkv", nb.all(), qkv.all(), m)
+        // Queries and keys turn, values do not.
+        v.nn.turn(mut g, qkv.all(), cb.all(), sb.all(), cb.all(), m, 3 * V_HEADS, V_HD, 2 * V_HEADS, false)
+        v.nn.attention(mut g, qkv.all(), qkv.all(), qkv.all(), ab.all(), m, heads)
+        v.apply(mut g, gg, "${p}attn.proj", ab.all(), ob.all(), m)
+        v.nn.add(mut g, xb.all(), ob.all(), m * V_H, 0, 0)
+        v.norm(mut g, gg, "${p}norm2", xb.all(), nb.all(), m, V_H)
+        v.apply(mut g, gg, "${p}mlp.linear_fc1", nb.all(), up.all(), m)
+        v.nn.gelu(mut g, up.all(), m * V_FFN, false)
+        v.apply(mut g, gg, "${p}mlp.linear_fc2", up.all(), ob.all(), m)
+        v.nn.add(mut g, xb.all(), ob.all(), m * V_H, 0, 0)
+        g.finish()
+        if layer == 8 || layer == 16 || layer == 24 {
+            let d = "visual.deepstack_merger_list.${deep.len()}."
+            v.norm(mut g, gg, "${d}norm", xb.all(), mb.all(), quarter, V_MERGED)
+            v.apply(mut g, gg, "${d}linear_fc1", mb.all(), mid.all(), quarter)
+            v.nn.gelu(mut g, mid.all(), quarter * V_MERGED, true)
+            v.apply(mut g, gg, "${d}linear_fc2", mid.all(), tail.all(), quarter)
+            deep.push(g.download(down, tail.at(0, quarter * v.out * 4), quarter * v.out))
+        }
+    }
+    v.norm(mut g, gg, "visual.merger.norm", xb.all(), nb.all(), m, V_H)
+    v.apply(mut g, gg, "visual.merger.linear_fc1", nb.all(), mid.all(), quarter)
+    v.nn.gelu(mut g, mid.all(), quarter * V_MERGED, false)
+    v.apply(mut g, gg, "visual.merger.linear_fc2", mid.all(), tail.all(), quarter)
+    let tokens = g.download(down, tail.at(0, quarter * v.out * 4), quarter * v.out)
+    for b in [cb, sb, xb, nb, qkv, ab, ob, up, mb, mid, tail, down] { g.release(b) }
+    ImageEmbed { tokens: tokens, deep: deep, gh: gh, gw: gw }
+}

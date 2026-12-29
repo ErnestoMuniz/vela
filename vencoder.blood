@@ -1,0 +1,225 @@
+/// MiniMax-H3 video VAE encoder, for single still frames. With one frame the causal padding leaves
+/// only the last temporal slice of every 3-D kernel in play, so the network is a 2-D ResNet.
+/// It runs on the GPU, with the feature maps staying in VRAM.
+namespace vela
+
+/// A `[h, w, c]` feature map in one of the three map buffers.
+@derive(Copy)
+priv struct Map2 { at: u64, h: u64, w: u64, c: u64 }
+
+/// Weights and biases are packed and sent to the GPU once, on first use.
+priv struct Enc { st: SafeTensors, nn: Nn, pipe: Pipe, gnorm: Pipe, maps: Vec<Buf>, stats: Buf, up: Buf, down: Buf, names: Map<str, u64>, weights: Vec<Buf>, biases: Vec<Buf> }
+
+priv const ENC_WEIGHTS: u64 = 10000000
+priv const ENC_MAP: u64 = 9000000
+
+priv fn Enc.open(mut g: Gpu, path: str) -> Enc needs { C, Vk, std.sys.Stdio, std.mem.Arena } {
+    Enc {
+        st: SafeTensors.open(path),
+        nn: Nn.open(mut g),
+        pipe: g.pipeline("vae_conv", 4, 36),
+        gnorm: g.pipeline("nn_gnorm", 5, 12),
+        maps: [g.vram(ENC_MAP * 4), g.vram(ENC_MAP * 4), g.vram(ENC_MAP * 4)],
+        stats: g.vram(32 * 8),
+        up: g.buffer(ENC_WEIGHTS * 4, 1),
+        down: g.buffer(16 * 16 * 48 * 4, 2),
+        names: [], weights: [], biases: [],
+    }
+}
+
+priv fn Enc.close(e: Enc, mut g: Gpu) needs { Vk } {
+    for b in [e.stats, e.up, e.down] { g.release(b) }
+    for b in e.maps { g.release(b) }
+    for b in e.weights { g.release(b) }
+    for b in e.biases { g.release(b) }
+}
+
+priv fn round4(n: u64) -> u64 { (n + 3) / 4 * 4 }
+
+/// Index of the GPU copy of convolution `name`, uploading it if it is the first use.
+priv fn Enc.load(mut e: Enc, mut g: Gpu, name: str, ks: u64, oc: u64, ic: u64) -> u64 needs { C, Vk, std.sys.Stdio } {
+    if e.names.get_cloned(name.clone()) is .Some(i) { return i }
+    let src = e.st.floats("$name.weight")
+    let bias = e.st.floats("$name.bias")
+    let ic4 = round4(ic)
+    let weights: Vec<f32> = Vec.filled(oc * ks * ks * ic4, 0.0)
+    // Torch layout [oc, ic, kt, kh, kw]; keep the last temporal slice.
+    let kk = ks * ks
+    for o in 0..oc {
+        for i in 0..ic {
+            let at = ((o * ic + i) * ks + (ks - 1)) * kk
+            for k in 0..kk { weights[(o * kk + k) * ic4 + i] = src[at + k] }
+        }
+    }
+    let n = weights.len()
+    let w = g.vram(n * 2)
+    let b = g.vram(oc * 4)
+    let wide = g.vram(n * 4)
+    g.upload(e.up, weights[..], wide.at(0, n * 4))
+    e.nn.to_f16(mut g, wide.all(), w.all(), n, false)
+    g.finish()
+    g.release(wide)
+    g.upload(e.up, bias[..], b.at(0, oc * 4))
+    let index = e.weights.len()
+    e.weights.push(w)
+    e.biases.push(b)
+    e.names.insert(name.clone(), index)
+    index
+}
+
+priv fn Enc.load_norm(mut e: Enc, mut g: Gpu, name: str) -> u64 needs { C, Vk, std.sys.Stdio } {
+    if e.names.get_cloned(name.clone()) is .Some(i) { return i }
+    let gamma = e.st.floats("$name.weight")
+    let beta = e.st.floats("$name.bias")
+    let w = g.vram(gamma.len() * 4)
+    let b = g.vram(beta.len() * 4)
+    g.upload(e.up, gamma[..], w.at(0, gamma.len() * 4))
+    g.upload(e.up, beta[..], b.at(0, beta.len() * 4))
+    let index = e.weights.len()
+    e.weights.push(w)
+    e.biases.push(b)
+    e.names.insert(name.clone(), index)
+    index
+}
+
+/// Record convolution `name`, `x` into map buffer `to`. `ks` is 3 or 1; `pad` is the reflect padding
+/// before the first pixel.
+priv fn Enc.conv(mut e: Enc, mut g: Gpu, name: str, x: Map2, to: u64, ks: u64, oc: u64, stride: u64, pad: u64) -> Map2 needs { C, Vk, std.sys.Stdio } {
+    let ic4 = round4(x.c)
+    let at = e.load(mut g, name, ks, oc, x.c)
+    let oh = x.h / stride
+    let ow = x.w / stride
+    let pc: [u32; 9] = [x.h.to_u32(), x.w.to_u32(), (ic4 / 4).to_u32(), oc.to_u32(), ks.to_u32(), stride.to_u32(), pad.to_u32(), oh.to_u32(), ow.to_u32()]
+    g.run(e.pipe, [e.maps[x.at].all(), e.weights[at].all(), e.biases[at].all(), e.maps[to].all()], pc, (oh * ow + 63) / 64, (oc + 63) / 64, 1)
+    g.barrier()
+    Map2 { at: to, h: oh, w: ow, c: oc }
+}
+
+/// Record group norm (32 groups) with the stored affine, then SiLU.
+priv fn Enc.norm_silu(mut e: Enc, mut g: Gpu, name: str, x: Map2, to: u64) -> Map2 needs { C, Vk, std.sys.Stdio } {
+    let at = e.load_norm(mut g, name)
+    let pixels = x.h * x.w
+    let n = pixels * x.c
+    let bufs: [Sl; 5] = [e.maps[x.at].all(), e.stats.all(), e.weights[at].all(), e.biases[at].all(), e.maps[to].all()]
+    g.run(e.gnorm, bufs, [pixels.to_u32(), x.c.to_u32(), 0u32], 32, 1, 1)
+    g.barrier()
+    let groups = (n + 63) / 64
+    let gx: u64 = if groups > 32768 { 32768 } else { groups }
+    g.run(e.gnorm, bufs, [pixels.to_u32(), x.c.to_u32(), 1u32], gx, (groups + gx - 1) / gx, 1)
+    g.barrier()
+    Map2 { at: to, ..x }
+}
+
+/// One tile: normalized `[h, w, 3]` pixels to `[h/16, w/16, 48]` moments.
+priv fn Enc.tile(mut e: Enc, mut g: Gpu, pixels: [f32], ph: u64, pw: u64) -> Vec<f32> needs { C, Vk, std.sys.Stdio } {
+    let mults: [u64; 6] = [1, 2, 2, 4, 4, 8]
+    // The input of the first convolution is padded to four channels.
+    let padded: Vec<f32> = Vec.filled(ph * pw * 4, 0.0)
+    for p in 0..ph * pw {
+        for i in 0..3 { padded[p * 4 + i] = pixels[p * 3 + i] }
+    }
+    g.upload(e.up, padded[..], e.maps[1].at(0, padded.len() * 4))
+    let x = e.conv(mut g, "encoder.conv_in", Map2 { at: 1, h: ph, w: pw, c: 3 }, 0, 3, 128, 1, 1)
+    for level in 0..6 {
+        let ch = 128 * mults[level]
+        for block in 0..2 {
+            let p = "encoder.down.$level.block.$block."
+            // The two map buffers that do not hold `x`.
+            let s = (x.at + 1) % 3
+            let t = (x.at + 2) % 3
+            let a = e.norm_silu(mut g, "${p}norm1", x, s)
+            let b = e.conv(mut g, "${p}conv1", a, t, 3, ch, 1, 1)
+            let c = e.norm_silu(mut g, "${p}norm2", b, s)
+            let h = e.conv(mut g, "${p}conv2", c, t, 3, ch, 1, 1)
+            if x.c != ch { x = e.conv(mut g, "${p}nin_shortcut", x, s, 1, ch, 1, 0) }
+            e.nn.add(mut g, e.maps[h.at].all(), e.maps[x.at].all(), h.h * h.w * ch, 0, 0)
+            x = h
+        }
+        // Downsampling pads only past the end, which the reflection in the shader does by itself.
+        if level < 4 { x = e.conv(mut g, "encoder.down.$level.downsample.conv", x, (x.at + 1) % 3, 3, ch, 2, 0) }
+        g.finish()
+    }
+    let n = e.norm_silu(mut g, "encoder.norm_out", x, (x.at + 1) % 3)
+    let out = e.conv(mut g, "encoder.conv_out", n, x.at, 3, 48, 1, 1)
+    let q = e.conv(mut g, "quant_conv", out, n.at, 1, 48, 1, 0)
+    g.download(e.down, e.maps[q.at].at(0, q.h * q.w * 48 * 4), q.h * q.w * 48)
+}
+
+/// Where the tiles of one axis start: `[0, n - tile]` covered with about a quarter of overlap.
+priv fn tile_offsets(n: u64, tile: u64) -> Vec<u64> {
+    if tile >= n { return [0] }
+    let extent = n - tile
+    let target: f32 = extent.to_f32() / (0.75 * tile.to_f32())
+    let least = 1 + (extent - 1) / (tile - 1)
+    let most = if 2 * extent / tile > 1 { 2 * extent / tile } else { 1 }
+    let low = std.num.clamp(target.floor().to_u64(), least, most)
+    let high = std.num.clamp(target.ceil().to_u64(), least, most)
+    let intervals = if (1.0 / high.to_f32() - 1.0 / target).abs() < (1.0 / low.to_f32() - 1.0 / target).abs() { high } else { low }
+    let out: Vec<u64> = []
+    for i in 0..intervals + 1 { out.push(i * extent / intervals) }
+    out
+}
+
+/// Smootherstep blend weights of tile `k` along one axis.
+priv fn tile_weights(at: [u64], k: u64, tile: u64, n: u64) -> Vec<f32> {
+    let before: u64 = if k > 0 { at[k - 1] + tile - at[k] } else { 0 }
+    let after: u64 = if k + 1 < at.len() { at[k] + tile - at[k + 1] } else { 0 }
+    let out: Vec<f32> = Vec.filled(tile, 1.0)
+    for i in 0..tile {
+        let t: f32 = 1.0
+        if i < before { t = i.to_f32() / before.to_f32() }
+        if i + after >= tile { t = (tile - i).to_f32() / after.to_f32() }
+        t = std.f32.clamp(t, 0.0, 1.0)
+        out[i] = t * t * t * (t * (6.0 * t - 15.0) + 10.0)
+    }
+    out
+}
+
+/// Encode pictures of `[3, height, width]` pixels in 0..1, each to its `[24, height/16, width/16]`
+/// latent mean.
+pub fn encode_frames(mut g: Gpu, path: str, pictures: [Vec<f32>], width: u64, height: u64) -> Vec<Vec<f32>> needs { C, Vk, std.sys.Stdio, std.mem.Arena } {
+    let e = Enc.open(mut g, path)
+    let out: Vec<Vec<f32>> = []
+    for k in 0..pictures.len() { out.push(e.frame(mut g, pictures[k][..], width, height)) }
+    e.close(mut g)
+    out
+}
+
+/// One picture, in blended 256-pixel tiles.
+priv fn Enc.frame(mut e: Enc, mut g: Gpu, rgb: [f32], width: u64, height: u64) -> Vec<f32> needs { C, Vk, std.sys.Stdio } {
+    let lw = width / 16
+    let lh = height / 16
+    let tw = if lw < 16 { lw } else { 16 }
+    let th = if lh < 16 { lh } else { 16 }
+    let xs = tile_offsets(lw, tw)
+    let ys = tile_offsets(lh, th)
+    let out: Vec<f32> = Vec.filled(24 * lh * lw, 0.0)
+    let mean: [f32; 3] = [0.485, 0.456, 0.406]
+    let dev: [f32; 3] = [0.229, 0.224, 0.225]
+    for j in 0..ys.len() {
+        let wy = tile_weights(ys[..], j, th, lh)
+        for i in 0..xs.len() {
+            let wx = tile_weights(xs[..], i, tw, lw)
+            let ph = th * 16
+            let pw = tw * 16
+            let pixels: Vec<f32> = Vec.filled(ph * pw * 3, 0.0)
+            for y in 0..ph {
+                for x in 0..pw {
+                    for c in 0..3 {
+                        let v = rgb[(c * height + ys[j] * 16 + y) * width + xs[i] * 16 + x]
+                        pixels[(y * pw + x) * 3 + c] = (v - mean[c]) / dev[c]
+                    }
+                }
+            }
+            let m = e.tile(mut g, pixels[..], ph, pw)
+            for y in 0..th {
+                for x in 0..tw {
+                    for c in 0..24 {
+                        out[(c * lh + ys[j] + y) * lw + xs[i] + x] += m[(y * tw + x) * 48 + c] * (wx[x] * wy[y])
+                    }
+                }
+            }
+        }
+    }
+    out
+}

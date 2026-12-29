@@ -1,0 +1,45 @@
+#version 450
+// Group norm (32 groups) of a [pixels, C] map. Mode 0: one workgroup per group writes its mean and
+// inverse deviation. Mode 1: apply them with the affine, then SiLU.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) buffer Stats { vec2 st[]; };
+layout(std430, binding = 2) readonly buffer G { float gamma[]; };
+layout(std430, binding = 3) readonly buffer Bt { float beta[]; };
+layout(std430, binding = 4) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC { uint pixels; uint C; uint mode; };
+
+shared float red[64];
+
+float total(float v) {
+    red[gl_LocalInvocationIndex] = v;
+    barrier();
+    float t = 0.0;
+    for (uint i = 0u; i < 64u; i++) t += red[i];
+    barrier();
+    return t;
+}
+
+void main() {
+    uint per = C / 32u;
+    if (mode == 0u) {
+        uint g = gl_WorkGroupID.x, n = pixels * per, lid = gl_LocalInvocationIndex;
+        float s = 0.0;
+        for (uint i = lid; i < n; i += 64u) s += x[(i / per) * C + g * per + i % per];
+        float mean = total(s) / float(n);
+        float q = 0.0;
+        for (uint i = lid; i < n; i += 64u) {
+            float d = x[(i / per) * C + g * per + i % per] - mean;
+            q += d * d;
+        }
+        float var_ = total(q) / float(n);
+        if (lid == 0u) st[g] = vec2(mean, inversesqrt(var_ + 0.000001));
+    } else {
+        uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 64u);
+        if (i >= pixels * C) return;
+        uint c = i % C;
+        vec2 s = st[c / per];
+        float v = (x[i] - s.x) * s.y * gamma[c] + beta[c];
+        y[i] = v / (1.0 + exp(-v));
+    }
+}

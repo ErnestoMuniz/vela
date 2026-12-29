@@ -1,0 +1,398 @@
+/// Block layout in VRAM and the command recording of one transformer block.
+namespace vela
+
+pub const HIDDEN: u64 = 5376
+pub const HEADS: u64 = 56
+pub const HEAD_DIM: u64 = 128
+pub const INNER: u64 = 7168
+pub const FFN: u64 = 14336
+pub const FFN_CHUNK: u64 = 8192
+
+/// One quantized weight: where it sits in the file and inside its block's VRAM blob.
+@derive(Copy)
+pub struct W8 { inn: u64, out: u64, q_off: u64, q_bytes: u64, sc_off: u64, sc_bytes: u64, rel_q: u64, rel_sc: u64, kind: u64 }
+
+@derive(Copy)
+pub struct Lin { low: bool, rank: u64, full: W8, down: W8, up: W8 }
+
+@derive(Copy)
+pub struct Block {
+    has_adaln: bool,
+    split: bool,
+    norm1: u64, norm2: u64, qnorm: u64, knorm: u64,
+    qkv: W8, q: Lin, k: Lin, v: Lin, out: Lin, fc1: Lin, fc2: Lin,
+    total: u64,
+    resident: bool,
+    vram: Buf,
+}
+
+priv const RN1: u64 = 0
+priv const RN2: u64 = 21504
+priv const RQN: u64 = 43008
+priv const RKN: u64 = 43520
+priv const WEIGHTS_AT: u64 = 44032
+
+priv fn align256(x: u64) -> u64 { (x + 255) / 256 * 256 }
+
+priv fn empty_w8() -> W8 { W8 { inn: 0, out: 0, q_off: 0, q_bytes: 0, sc_off: 0, sc_bytes: 0, rel_q: 0, rel_sc: 0, kind: 0 } }
+
+priv fn place(f: VelaFile, name: str, mut cur: u64) -> W8 needs { std.sys.Stdio } {
+    let e = f.entry(name)
+    let kind: u64 = if e.kind == 4 { 2 } else if e.kind == 3 { 1 } else if e.kind == 2 { 0 } else { die("unquantized weight where W8/W4 expected: $name")
+        0 }
+    let rel_q = cur
+    cur = align256(cur + e.bytes)
+    let rel_sc = cur
+    cur = align256(cur + e.sc_bytes)
+    W8 { inn: e.ne0, out: e.ne1, q_off: e.off, q_bytes: e.bytes, sc_off: e.sc_off, sc_bytes: e.sc_bytes, rel_q: rel_q, rel_sc: rel_sc, kind: kind }
+}
+
+priv fn place_lin(f: VelaFile, base: str, mut cur: u64) -> Lin needs { std.sys.Stdio } {
+    let down_name = "$base.down.weight"
+    if f.has(down_name) {
+        let down = place(f, down_name, mut cur)
+        let up = place(f, "$base.up.weight", mut cur)
+        Lin { low: true, rank: down.out, full: empty_w8(), down: down, up: up }
+    } else {
+        let full = place(f, "$base.weight", mut cur)
+        Lin { low: false, rank: 0, full: full, down: empty_w8(), up: empty_w8() }
+    }
+}
+
+priv fn no_lin() -> Lin { Lin { low: false, rank: 0, full: empty_w8(), down: empty_w8(), up: empty_w8() } }
+
+pub fn load_block(f: VelaFile, prefix: str, has_adaln: bool) -> Block needs { std.sys.Stdio } {
+    let cur = WEIGHTS_AT
+    let split = !f.has("$prefix.attn.qkv_proj.weight")
+    let qkv = empty_w8()
+    let q = no_lin()
+    let k = no_lin()
+    let v = no_lin()
+    if split {
+        q = place_lin(f, "$prefix.attn.q_proj", mut cur)
+        k = place_lin(f, "$prefix.attn.k_proj", mut cur)
+        v = place_lin(f, "$prefix.attn.v_proj", mut cur)
+    } else {
+        qkv = place(f, "$prefix.attn.qkv_proj.weight", mut cur)
+    }
+    let out = place_lin(f, "$prefix.attn.out_proj", mut cur)
+    let fc1 = place_lin(f, "$prefix.mlp.fc1", mut cur)
+    let fc2 = place_lin(f, "$prefix.mlp.fc2", mut cur)
+    Block {
+        has_adaln: has_adaln, split: split,
+        norm1: f.entry("$prefix.norm1.weight").off,
+        norm2: f.entry("$prefix.norm2.weight").off,
+        qnorm: f.entry("$prefix.attn.q_norm.weight").off,
+        knorm: f.entry("$prefix.attn.k_norm.weight").off,
+        qkv: qkv, q: q, k: k, v: v, out: out, fc1: fc1, fc2: fc2,
+        total: cur, resident: false, vram: Buf { buf: 0, mem: 0, size: 0, mapped: 0 },
+    }
+}
+
+priv fn copy_w8(file: Mapped, w: W8, dst: u64) needs { C } {
+    if w.q_bytes > 0 {
+        C.blit(dst + w.rel_q, file.addr + w.q_off, w.q_bytes)
+        C.blit(dst + w.rel_sc, file.addr + w.sc_off, w.sc_bytes)
+    }
+}
+
+priv fn copy_lin(file: Mapped, l: Lin, dst: u64) needs { C } {
+    if l.low {
+        copy_w8(file, l.down, dst)
+        copy_w8(file, l.up, dst)
+    } else {
+        copy_w8(file, l.full, dst)
+    }
+}
+
+/// Assemble a block's blob (norms then weights) at `dst`, straight from the mapped file.
+pub fn Block.gather(b: Block, file: Mapped, dst: u64) needs { C } {
+    C.blit(dst + RN1, file.addr + b.norm1, HIDDEN * 4)
+    C.blit(dst + RN2, file.addr + b.norm2, HIDDEN * 4)
+    C.blit(dst + RQN, file.addr + b.qnorm, HEAD_DIM * 4)
+    C.blit(dst + RKN, file.addr + b.knorm, HEAD_DIM * 4)
+    if b.split {
+        copy_lin(file, b.q, dst)
+        copy_lin(file, b.k, dst)
+        copy_lin(file, b.v, dst)
+    } else {
+        copy_w8(file, b.qkv, dst)
+    }
+    copy_lin(file, b.out, dst)
+    copy_lin(file, b.fc1, dst)
+    copy_lin(file, b.fc2, dst)
+}
+
+@derive(Copy)
+pub struct DitPipes {
+    gemm: Pipe, gemm_f16: Pipe, gemm_res: Pipe,
+    w4_f16: Pipe, w4_res: Pipe, w4row_f16: Pipe, w4row_res: Pipe,
+    rmsnorm: Pipe, quant: Pipe, swiglu: Pipe, qk_rope: Pipe,
+    kv_prep: Pipe, route: Pipe, attn: Pipe,
+}
+
+pub fn DitPipes.load(mut g: Gpu) -> DitPipes needs { C, Vk, std.sys.Stdio, std.mem.Arena } {
+    DitPipes {
+        gemm: g.pipeline("dit_w8a8_128x128_f32", 5, 12),
+        gemm_f16: g.pipeline("dit_w8a8_128x128_f16", 5, 16),
+        gemm_res: g.pipeline("dit_w8a8_128x128_res_gate", 7, 16),
+        w4_f16: g.pipeline("dit_w4g64_128x128_f16", 5, 16),
+        w4_res: g.pipeline("dit_w4g64_128x128_res_gate", 7, 16),
+        w4row_f16: g.pipeline("dit_w4row_128x128_f16", 5, 16),
+        w4row_res: g.pipeline("dit_w4row_128x128_res_gate", 7, 16),
+        rmsnorm: g.pipeline("dit_rmsnorm_adaln_convrot_quant", 6, 16),
+        quant: g.pipeline("dit_convrot_quant", 3, 12),
+        swiglu: g.pipeline("dit_swiglu_convrot_quant", 3, 12),
+        qk_rope: g.pipeline("qk_norm_rope_f16", 11, 24),
+        kv_prep: g.pipeline("kv_prep_sage2_fast", 9, 20),
+        route: g.pipeline("sol_route", 5, 28),
+        attn: g.pipeline("sol_sage2_int8", 9, 20),
+    }
+}
+
+/// The activation buffers of the transformer, sized for `L` tokens.
+@derive(Copy)
+pub struct Arena {
+    l: u64,
+    x: Buf, big: Buf, aux1: Buf, aux2: Buf, aq: Buf, asc: Buf,
+    qi8: Buf, qsc: Buf, ki8: Buf, ksc: Buf, vi8: Buf, vsc: Buf, kmean: Buf, kc: Buf, part: Buf,
+    rl: Buf, rc: Buf, mods: Buf, tmod: Buf, cos: Buf, sin: Buf,
+    bytes: u64,
+}
+
+priv fn max4(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    let ab = if a > b { a } else { b }
+    let cd = if c > d { c } else { d }
+    if ab > cd { ab } else { cd }
+}
+
+pub fn Arena.create(mut g: Gpu, l: u64, mods_bytes: u64) -> Arena needs { C, Vk, std.sys.Stdio } {
+    let nb = (l + 63) / 64
+    let fc = if l < FFN_CHUNK { l } else { FFN_CHUNK }
+    let before = g.allocated
+    let x = g.vram(l * HIDDEN * 4)
+    let big = g.vram(max4(fc * FFN * 4, l * INNER * 6, l * INNER * 4, l * HIDDEN * 4))
+    let aux1 = g.vram(max4(l * INNER * 2, l * 3584 * 4, 0, 0))
+    let aux2 = g.vram(l * INNER * 2)
+    let aq = g.vram(max4(l * (HIDDEN + 2560), fc * FFN, 0, 0))
+    let asc = g.vram(max4(4096, 2 * align256(l * 4), 0, 0))
+    let qi8 = g.vram(HEADS * l * HEAD_DIM)
+    let qsc = g.vram(HEADS * l * 4)
+    let ki8 = g.vram(HEADS * l * HEAD_DIM)
+    let ksc = g.vram(HEADS * nb * 4)
+    let vi8 = g.vram(HEADS * nb * 16 * HEAD_DIM * 4)
+    let vsc = g.vram(HEADS * HEAD_DIM * 4)
+    let kmean = g.vram(HEADS * HEAD_DIM * 4)
+    let kc = g.vram(HEADS * nb * HEAD_DIM * 4)
+    let part = g.vram(HEADS * 8 * HEAD_DIM * 8)
+    let rl = g.vram(HEADS * nb * nb * 4)
+    let rc = g.vram(HEADS * nb * 4)
+    let mods = g.vram(mods_bytes)
+    let tmod = g.vram(l * 4)
+    let cos = g.vram(l * 48 * 4)
+    let sin = g.vram(l * 48 * 4)
+    Arena {
+        l: l, x: x, big: big, aux1: aux1, aux2: aux2, aq: aq, asc: asc, qi8: qi8, qsc: qsc, ki8: ki8, ksc: ksc,
+        vi8: vi8, vsc: vsc, kmean: kmean, kc: kc, part: part, rl: rl, rc: rc, mods: mods, tmod: tmod, cos: cos, sin: sin,
+        bytes: g.allocated - before,
+    }
+}
+
+pub fn Arena.destroy(a: Arena, mut g: Gpu) needs { Vk } {
+    for b in [a.x, a.big, a.aux1, a.aux2, a.aq, a.asc, a.qi8, a.qsc, a.ki8, a.ksc, a.vi8, a.vsc, a.kmean, a.kc, a.part, a.rl, a.rc, a.mods, a.tmod, a.cos, a.sin] {
+        g.release(b)
+    }
+}
+
+/// What one block pass needs besides the block itself.
+@derive(Copy)
+pub struct Pass {
+    l: u64,
+    mods_off: u64,
+    mods_len: u64,
+    use_rope: bool,
+    exact_blocks: u64,
+    recompute: bool,
+    tau: f32,
+}
+
+priv const NORM_EPS: f32 = 0.00001
+priv const QKV_SCALE: f32 = 0.0078125
+priv const QKV_UNSCALE: f32 = 128.0
+
+priv fn weight_pipe(p: DitPipes, w: W8, f16_out: bool) -> Pipe {
+    if w.kind == 2 { p.w4row_f16 } else if w.kind == 1 { p.w4_f16 } else if f16_out { p.gemm_f16 } else { p.gemm }
+}
+
+priv fn gemm(mut g: Gpu, p: DitPipes, m: u64, w: W8, blk: Buf, aq: Sl, asc: Sl, out: Sl, f16_out: bool, scale: f32) needs { C, Vk, std.sys.Stdio } {
+    let bufs: [Sl; 5] = [aq, asc, blk.at(w.rel_q, w.q_bytes), blk.at(w.rel_sc, w.sc_bytes), out]
+    let pc: [u32; 4] = [m.to_u32(), w.out.to_u32(), w.inn.to_u32(), scale.to_bits()]
+    g.run(weight_pipe(p, w, f16_out), bufs, pc, (w.out + 127) / 128, (m + 127) / 128, 1)
+}
+
+priv fn gemm_res(mut g: Gpu, p: DitPipes, m: u64, w: W8, blk: Buf, aq: Sl, asc: Sl, x: Sl, mods: Sl, tmod: Sl, slot: u32) needs { C, Vk, std.sys.Stdio } {
+    let pipe = if w.kind == 2 { p.w4row_res } else if w.kind == 1 { p.w4_res } else { p.gemm_res }
+    let bufs: [Sl; 7] = [aq, asc, blk.at(w.rel_q, w.q_bytes), blk.at(w.rel_sc, w.sc_bytes), x, mods, tmod]
+    let pc: [u32; 4] = [m.to_u32(), w.out.to_u32(), w.inn.to_u32(), slot]
+    g.run(pipe, bufs, pc, (w.out + 127) / 128, (m + 127) / 128, 1)
+}
+
+priv fn quant(mut g: Gpu, p: DitPipes, m: u64, k: u64, mode: u32, x: Sl, aq: Sl, asc: Sl) needs { C, Vk, std.sys.Stdio } {
+    let pc: [u32; 3] = [m.to_u32(), k.to_u32(), mode]
+    g.run(p.quant, [x, aq, asc], pc, m, 1, 1)
+}
+
+/// `out = lin(aq)`; a low-rank pair goes through `tmp` and is requantized in between.
+priv fn linear_pass(mut g: Gpu, p: DitPipes, a: Arena, m: u64, lin: Lin, blk: Buf, aq: Sl, asc: Sl, out: Sl, tmp: Buf, aq_off: u64, asc_off: u64, f16_out: bool, scale: f32) needs { C, Vk, std.sys.Stdio } {
+    if !lin.low {
+        gemm(mut g, p, m, lin.full, blk, aq, asc, out, f16_out, scale)
+    } else {
+        let t = tmp.at(0, m * lin.rank * 4)
+        gemm(mut g, p, m, lin.down, blk, aq, asc, t, false, 1.0)
+        g.barrier()
+        let aq2 = a.aq.at(aq_off, m * (lin.rank / 4) * 4)
+        let asc2 = a.asc.at(asc_off, m * 4)
+        quant(mut g, p, m, lin.rank, 0, t, aq2, asc2)
+        g.barrier()
+        gemm(mut g, p, m, lin.up, blk, aq2, asc2, out, f16_out, scale)
+    }
+}
+
+priv fn linear_res(mut g: Gpu, p: DitPipes, a: Arena, m: u64, lin: Lin, blk: Buf, aq: Sl, asc: Sl, x: Sl, mods: Sl, tmod: Sl, slot: u32) needs { C, Vk, std.sys.Stdio } {
+    if !lin.low {
+        gemm_res(mut g, p, m, lin.full, blk, aq, asc, x, mods, tmod, slot)
+    } else {
+        let t = a.aux1.at(0, m * lin.rank * 4)
+        gemm(mut g, p, m, lin.down, blk, aq, asc, t, false, 1.0)
+        g.barrier()
+        let aq2 = a.aq.at(0, m * (lin.rank / 4) * 4)
+        let asc2 = a.asc.at(0, m * 4)
+        quant(mut g, p, m, lin.rank, 0, t, aq2, asc2)
+        g.barrier()
+        gemm_res(mut g, p, m, lin.up, blk, aq2, asc2, x, mods, tmod, slot)
+    }
+}
+
+/// Stage 1: norm, AdaLN, QKV, QK-norm + RoPE, KV preparation and SOL routing.
+pub fn record_prepare(mut g: Gpu, p: DitPipes, a: Arena, b: Block, blk: Buf, s: Pass) needs { C, Vk, std.sys.Stdio } {
+    let l = s.l
+    let x = a.x.at(0, l * HIDDEN * 4)
+    let mods = a.mods.at(s.mods_off, s.mods_len)
+    let tmod = a.tmod.at(0, l * 4)
+    let aq = a.aq.at(0, l * (HIDDEN / 4) * 4)
+    let asc = a.asc.at(0, l * 4)
+    let pair: u32 = if b.has_adaln { 0 } else { 2 }
+    let pc: [u32; 4] = [l.to_u32(), HIDDEN.to_u32(), NORM_EPS.to_bits(), pair]
+    g.run(p.rmsnorm, [x, blk.at(RN1, HIDDEN * 4), mods, tmod, aq, asc], pc, l, 1, 1)
+    g.barrier()
+
+    let q_bytes = align256(l * INNER * 2)
+    let q_out = a.big.at(0, l * INNER * 2)
+    let k_out = a.big.at(q_bytes, l * INNER * 2)
+    let v_out = a.big.at(2 * q_bytes, l * INNER * 2)
+    if !b.split {
+        gemm(mut g, p, l, b.qkv, blk, aq, asc, a.big.at(0, l * INNER * 6), true, QKV_SCALE)
+    } else {
+        let aq_off = align256(l * (HIDDEN / 4) * 4)
+        let asc_off = align256(l * 4)
+        linear_pass(mut g, p, a, l, b.q, blk, aq, asc, q_out, a.aux1, aq_off, asc_off, true, QKV_SCALE)
+        g.barrier()
+        linear_pass(mut g, p, a, l, b.k, blk, aq, asc, k_out, a.aux1, aq_off, asc_off, true, QKV_SCALE)
+        g.barrier()
+        linear_pass(mut g, p, a, l, b.v, blk, aq, asc, v_out, a.aux1, aq_off, asc_off, true, QKV_SCALE)
+    }
+    g.barrier()
+
+    let nb = (l + 63) / 64
+    let qi8 = a.qi8.at(0, HEADS * l * HEAD_DIM)
+    let qsc = a.qsc.at(0, HEADS * l * 4)
+    let kr = a.aux1.at(0, HEADS * l * HEAD_DIM * 2)
+    let vh = a.aux2.at(0, HEADS * l * HEAD_DIM * 2)
+    let cos = a.cos.at(0, l * 48 * 4)
+    let sin = a.sin.at(0, l * 48 * 4)
+    let in_q = if b.split { q_out } else { a.big.at(0, l * INNER * 6) }
+    let in_k = if b.split { k_out } else { q_out }
+    let in_v = if b.split { v_out } else { q_out }
+    let rope_pc: [u32; 6] = [l.to_u32(), HEADS.to_u32(), if b.split { 1u32 } else { 0u32 }, if s.use_rope { 1u32 } else { 0u32 }, NORM_EPS.to_bits(), QKV_UNSCALE.to_bits()]
+    g.run(p.qk_rope, [in_q, in_k, in_v, blk.at(RQN, HEAD_DIM * 4), blk.at(RKN, HEAD_DIM * 4), cos, sin, qi8, qsc, kr, vh], rope_pc, l, HEADS, 1)
+    g.barrier()
+
+    let ki8 = a.ki8.at(0, HEADS * l * HEAD_DIM)
+    let ksc = a.ksc.at(0, HEADS * nb * 4)
+    let kc = a.kc.at(0, HEADS * nb * HEAD_DIM * 4)
+    let kv: [Sl; 9] = [kr, vh, a.part.all(), a.kmean.all(), a.vsc.all(), a.vi8.at(0, HEADS * nb * 16 * HEAD_DIM * 4), ki8, ksc, kc]
+    for mode in 0..3 {
+        let kv_pc: [u32; 5] = [HEADS.to_u32(), l.to_u32(), nb.to_u32(), mode.to_u32(), QKV_UNSCALE.to_bits()]
+        let gx = if mode == 0 { 8 } else if mode == 1 { HEADS } else { nb }
+        let gy = if mode == 1 { 1 } else { HEADS }
+        g.run(p.kv_prep, kv, kv_pc, gx, gy, 1)
+        g.barrier()
+    }
+    if s.recompute {
+        let tau: f32 = if b.has_adaln { s.tau } else { -1000.0 }
+        let route_pc: [u32; 7] = [HEADS.to_u32(), l.to_u32(), nb.to_u32(), nb.to_u32(), s.exact_blocks.to_u32(), 2, tau.to_bits()]
+        g.run(p.route, [qi8, qsc, kc, a.rl.at(0, HEADS * nb * nb * 4), a.rc.at(0, HEADS * nb * 4)], route_pc, nb, HEADS, 1)
+        g.barrier()
+    }
+}
+
+/// Stage 2: SOL-Sage attention for heads `h_off .. h_off + h_cnt`.
+pub fn record_attention(mut g: Gpu, p: DitPipes, a: Arena, s: Pass, h_off: u64, h_cnt: u64) needs { C, Vk, std.sys.Stdio } {
+    let l = s.l
+    let nb = (l + 63) / 64
+    let bufs: [Sl; 9] = [
+        a.qi8.at(0, HEADS * l * HEAD_DIM),
+        a.qsc.at(0, HEADS * l * 4),
+        a.ki8.at(0, HEADS * l * HEAD_DIM),
+        a.ksc.at(0, HEADS * nb * 4),
+        a.vi8.at(0, HEADS * nb * 16 * HEAD_DIM * 4),
+        a.vsc.all(),
+        a.rl.at(0, HEADS * nb * nb * 4),
+        a.rc.at(0, HEADS * nb * 4),
+        a.big.at(0, HEADS * l * HEAD_DIM * 4),
+    ]
+    let pc: [u32; 5] = [HEADS.to_u32(), l.to_u32(), nb.to_u32(), nb.to_u32(), h_off.to_u32()]
+    g.run(p.attn, bufs, pc, nb, h_cnt, 1)
+    g.barrier()
+}
+
+/// Stage 3: requantize the attention output, then out_proj fused with the residual gate.
+pub fn record_output(mut g: Gpu, p: DitPipes, a: Arena, b: Block, blk: Buf, s: Pass) needs { C, Vk, std.sys.Stdio } {
+    let l = s.l
+    let attn_o = a.big.at(0, HEADS * l * HEAD_DIM * 4)
+    let aq = a.aq.at(0, l * (INNER / 4) * 4)
+    let asc = a.asc.at(0, l * 4)
+    quant(mut g, p, l, INNER, 1, attn_o, aq, asc)
+    g.barrier()
+    let slot: u32 = if b.has_adaln { 2 } else { 4294967295 }
+    linear_res(mut g, p, a, l, b.out, blk, aq, asc, a.x.at(0, l * HIDDEN * 4), a.mods.at(s.mods_off, s.mods_len), a.tmod.at(0, l * 4), slot)
+    g.barrier()
+}
+
+/// Stage 4: the FFN, in chunks of 8192 tokens.
+pub fn record_ffn(mut g: Gpu, p: DitPipes, a: Arena, b: Block, blk: Buf, s: Pass) needs { C, Vk, std.sys.Stdio } {
+    let m0: u64 = 0
+    while m0 < s.l {
+        let mc = if s.l - m0 < FFN_CHUNK { s.l - m0 } else { FFN_CHUNK }
+        let x = a.x.at(m0 * HIDDEN * 4, mc * HIDDEN * 4)
+        let tmod = a.tmod.at(m0 * 4, mc * 4)
+        let mods = a.mods.at(s.mods_off, s.mods_len)
+        let aq = a.aq.at(0, mc * (HIDDEN / 4) * 4)
+        let asc = a.asc.at(0, mc * 4)
+        let pair: u32 = if b.has_adaln { 1 } else { 2 }
+        let pc: [u32; 4] = [mc.to_u32(), HIDDEN.to_u32(), NORM_EPS.to_bits(), pair]
+        g.run(p.rmsnorm, [x, blk.at(RN2, HIDDEN * 4), mods, tmod, aq, asc], pc, mc, 1, 1)
+        g.barrier()
+        let fc1 = a.big.at(0, mc * FFN * 4)
+        linear_pass(mut g, p, a, mc, b.fc1, blk, aq, asc, fc1, a.aux1, 0, 0, true, QKV_SCALE)
+        g.barrier()
+        let aq_ffn = a.aq.at(0, mc * (FFN / 4) * 4)
+        let swi_pc: [u32; 3] = [mc.to_u32(), FFN.to_u32(), QKV_UNSCALE.to_bits()]
+        g.run(p.swiglu, [fc1, aq_ffn, asc], swi_pc, mc, 1, 1)
+        g.barrier()
+        let slot: u32 = if b.has_adaln { 5 } else { 4294967295 }
+        linear_res(mut g, p, a, mc, b.fc2, blk, aq_ffn, asc, x, mods, tmod, slot)
+        g.barrier()
+        m0 += FFN_CHUNK
+    }
+}
